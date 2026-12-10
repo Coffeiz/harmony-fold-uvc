@@ -1,0 +1,6 @@
+add_executable(gl_shader_tests test_shader_sources.cpp)
+target_link_libraries(gl_shader_tests PRIVATE gl_shaders)
+if(NOT MSVC)
+  target_compile_options(gl_shader_tests PRIVATE -Wall -Wextra -Werror)
+endif()
+add_test(NAME gl_shader_tests COMMAND gl_shader_tests)
