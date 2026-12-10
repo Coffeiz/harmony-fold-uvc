@@ -76,10 +76,20 @@ class SpscByteRing {
       overflow_bytes_.fetch_add(size - to_write, std::memory_order_relaxed);
     }
     if (to_write > 0) {
+      // Split at the physical end of the storage with explicit branches: on
+      // each branch every memcpy length is provably bounded by the branch
+      // condition, so no `a - b` correlation has to be proven by the
+      // compiler (keeps fortified builds warning-free).
+      // 以存储区物理末端为界显式分支拆分：每条分支上的 memcpy 长度都可由
+      // 分支条件直接定界，编译器无需证明 `a - b` 的相关性（fortify 构建无告警）。
       const size_t pos = head & kMask;
-      const size_t first_chunk = Capacity - pos < to_write ? Capacity - pos : to_write;
-      std::memcpy(buf_.data() + pos, data, first_chunk);
-      std::memcpy(buf_.data(), data + first_chunk, to_write - first_chunk);
+      const size_t contiguous = Capacity - pos;
+      if (to_write <= contiguous) {
+        std::memcpy(buf_.data() + pos, data, to_write);
+      } else {
+        std::memcpy(buf_.data() + pos, data, contiguous);
+        std::memcpy(buf_.data(), data + contiguous, to_write - contiguous);
+      }
       head_.store(head + to_write, std::memory_order_release);
     }
     return to_write;
@@ -99,10 +109,15 @@ class SpscByteRing {
     const size_t used = used_raw > Capacity ? Capacity : used_raw;
     const size_t to_read = size < used ? size : used;
     if (to_read > 0) {
+      // Same explicit-branch split as in Write(). / 与 Write() 相同的显式分支拆分。
       const size_t pos = tail & kMask;
-      const size_t first_chunk = Capacity - pos < to_read ? Capacity - pos : to_read;
-      std::memcpy(out, buf_.data() + pos, first_chunk);
-      std::memcpy(out + first_chunk, buf_.data(), to_read - first_chunk);
+      const size_t contiguous = Capacity - pos;
+      if (to_read <= contiguous) {
+        std::memcpy(out, buf_.data() + pos, to_read);
+      } else {
+        std::memcpy(out, buf_.data() + pos, contiguous);
+        std::memcpy(out + contiguous, buf_.data(), to_read - contiguous);
+      }
       tail_.store(tail + to_read, std::memory_order_release);
     }
     return to_read;
