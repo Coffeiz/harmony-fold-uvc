@@ -61,7 +61,15 @@ class SpscByteRing {
   size_t Write(const uint8_t* data, size_t size) {
     const size_t head = head_.load(std::memory_order_relaxed);
     const size_t tail = tail_.load(std::memory_order_acquire);
-    const size_t used = head - tail;
+    // Clamp to the ring capacity: under the SPSC contract `head - tail` never
+    // exceeds Capacity, but keeping the bound explicit guarantees that every
+    // memcpy below is provably capacity-bounded (helps fortified builds) and
+    // degrades safely instead of wrapping if the contract is ever violated.
+    // 将占用量限制在环容量内：SPSC 契约下 `head - tail` 不会超过 Capacity，
+    // 显式保留该界可确保下方每个 memcpy 的长度可证明地以容量为上界（有利于
+    // fortify 构建），且契约被破坏时安全退化而非计数回绕。
+    const size_t used_raw = head - tail;
+    const size_t used = used_raw > Capacity ? Capacity : used_raw;
     const size_t free_space = Capacity - used;
     const size_t to_write = size < free_space ? size : free_space;
     if (size > to_write) {
@@ -83,7 +91,12 @@ class SpscByteRing {
   size_t Read(uint8_t* out, size_t size) {
     const size_t tail = tail_.load(std::memory_order_relaxed);
     const size_t head = head_.load(std::memory_order_acquire);
-    const size_t used = head - tail;
+    // Same capacity clamp as in Write(): keeps memcpy lengths provably
+    // bounded even if the SPSC contract is ever violated.
+    // 与 Write() 相同的容量钳制：即使 SPSC 契约被破坏，也保证 memcpy 长度
+    // 可证明有界。
+    const size_t used_raw = head - tail;
+    const size_t used = used_raw > Capacity ? Capacity : used_raw;
     const size_t to_read = size < used ? size : used;
     if (to_read > 0) {
       const size_t pos = tail & kMask;
