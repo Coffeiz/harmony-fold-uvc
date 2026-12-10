@@ -103,9 +103,14 @@ UVC_TEST(MjpegFrameSplitAcrossPackets) {
   Bytes p1(frame.begin(), frame.begin() + 4);
   Bytes p2(frame.begin() + 4, frame.begin() + 8);
   Bytes p3(frame.begin() + 8, frame.end());
+  // First packet: 12-byte payload header (bmHeaderInfo + PTS + SCR) + 4 payload
+  // bytes. Feed exactly packet.size() — a wrong length would read past the
+  // buffer.
+  // 首包：12 字节载荷头（bmHeaderInfo + PTS + SCR）+ 4 字节载荷。必须恰好传入
+  // packet.size() —— 长度错误会越界读取。
+  const Bytes pkt1 = MakePacket(false, false, false, p1, true, 12345, true);
   UVC_EXPECT_EQ(
-      assembler.Feed(MakePacket(false, false, false, p1, true, 12345, true).data(), 14 + 4,
-                     &captured, OnFrame),
+      assembler.Feed(pkt1.data(), pkt1.size(), &captured, OnFrame),
       uvc::FeedResult::kNeedMoreData);
   UVC_EXPECT_EQ(
       assembler.Feed(MakePacket(false, false, false, p2).data(), 6, &captured, OnFrame),

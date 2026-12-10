@@ -303,20 +303,24 @@ std::string GuidToString(const std::array<uint8_t, 16>& guid) {
   static const char* kHex = "0123456789abcdef";
   std::string s;
   s.reserve(36);
+  // Hex-print the GUID bytes in order, grouped 4-2-2-2-6 with dashes
+  // (the textual form used throughout the UVC specification).
+  // 按字节顺序以十六进制输出，按 4-2-2-2-6 分组并以短横线分隔
+  // （UVC 规范通用的文本形式）。
   auto append = [&s, &guid](size_t from, size_t count) {
     for (size_t k = 0; k < count; ++k) {
-      if (!s.empty() && s.size() % 5 == 4) {
-        // Insert dashes at 4-2-2-2-6 byte boundaries. / 在 4-2-2-2-6 字节边界插入短横线。
-        s.push_back('-');
-      }
       s.push_back(kHex[(guid[from + k] >> 4) & 0x0F]);
       s.push_back(kHex[guid[from + k] & 0x0F]);
     }
   };
   append(0, 4);
+  s.push_back('-');
   append(4, 2);
+  s.push_back('-');
   append(6, 2);
+  s.push_back('-');
   append(8, 2);
+  s.push_back('-');
   append(10, 6);
   return s;
 }
