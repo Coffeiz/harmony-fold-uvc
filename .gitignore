@@ -1,0 +1,25 @@
+# Build & IDE
+.idea/
+.vscode/
+.DS_Store
+build/
+cmake-build-*/
+out/
+dist/
+
+# HarmonyOS / DevEco Studio
+apps/fold-uvc-monitor/.hvigor/
+apps/fold-uvc-monitor/hvigor/
+apps/fold-uvc-monitor/oh_modules/
+apps/fold-uvc-monitor/entry/oh_modules/
+apps/fold-uvc-monitor/entry/build/
+apps/fold-uvc-monitor/entry/.cxx/
+apps/fold-uvc-monitor/local.properties
+
+# C/C++ artifacts
+*.o
+*.a
+*.so
+*.dylib
+*.exe
+compile_commands.json
