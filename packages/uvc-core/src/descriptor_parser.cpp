@@ -303,25 +303,48 @@ std::string GuidToString(const std::array<uint8_t, 16>& guid) {
   static const char* kHex = "0123456789abcdef";
   std::string s;
   s.reserve(36);
-  // Hex-print the GUID bytes in order, grouped 4-2-2-2-6 with dashes
-  // (the textual form used throughout the UVC specification).
-  // 按字节顺序以十六进制输出，按 4-2-2-2-6 分组并以短横线分隔
-  // （UVC 规范通用的文本形式）。
-  auto append = [&s, &guid](size_t from, size_t count) {
+  // Microsoft GUID text form: the first three fields (Data1:4, Data2:2,
+  // Data3:2) are little-endian words in binary form, so their text form is
+  // the byte sequence printed in reverse; Data4 (8 bytes, including the
+  // trailing 00AA00389B71 family suffix) is printed in order. This is the
+  // canonical spelling used by DirectShow/UVC ("32595559-0000-0010-...").
+  // 微软 GUID 文本形式：前三个字段（Data1:4、Data2:2、Data3:2）在二进制中
+  // 是小端字，因此其文本形式需按字节反序输出；Data4（8 字节，含
+  // 00AA00389B71 后缀）按原序输出。这是 DirectShow/UVC 采用的规范写法
+  // （"32595559-0000-0010-..."）。
+  auto append = [&s](const std::array<uint8_t, 16>& g, size_t from, size_t count) {
     for (size_t k = 0; k < count; ++k) {
-      s.push_back(kHex[(guid[from + k] >> 4) & 0x0F]);
-      s.push_back(kHex[guid[from + k] & 0x0F]);
+      const uint8_t b = g[from + k];
+      s.push_back(kHex[(b >> 4) & 0x0F]);
+      s.push_back(kHex[b & 0x0F]);
     }
   };
-  append(0, 4);
+  // Data1 (LE). / 字段 1（小端）。
+  const uint8_t d1[4] = {guid[3], guid[2], guid[1], guid[0]};
+  for (uint8_t b : d1) {
+    s.push_back(kHex[(b >> 4) & 0x0F]);
+    s.push_back(kHex[b & 0x0F]);
+  }
   s.push_back('-');
-  append(4, 2);
+  // Data2 (LE). / 字段 2（小端）。
+  const uint8_t d2[2] = {guid[5], guid[4]};
+  for (uint8_t b : d2) {
+    s.push_back(kHex[(b >> 4) & 0x0F]);
+    s.push_back(kHex[b & 0x0F]);
+  }
   s.push_back('-');
-  append(6, 2);
+  // Data3 (LE). / 字段 3（小端）。
+  const uint8_t d3[2] = {guid[7], guid[6]};
+  for (uint8_t b : d3) {
+    s.push_back(kHex[(b >> 4) & 0x0F]);
+    s.push_back(kHex[b & 0x0F]);
+  }
   s.push_back('-');
-  append(8, 2);
+  // Data4, first 2 bytes in order. / 字段 4 的前 2 字节按原序。
+  append(guid, 8, 2);
   s.push_back('-');
-  append(10, 6);
+  // Data4, remaining 6 bytes in order (family suffix). / 字段 4 剩余 6 字节按原序。
+  append(guid, 10, 6);
   return s;
 }
 
