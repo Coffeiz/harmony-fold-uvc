@@ -39,3 +39,9 @@ harmony-fold-uvc/
 
 请先阅读 [docs/harmony-uvc-monitor-spec.md](docs/harmony-uvc-monitor-spec.md) 了解延迟预算、模块边界、审核红线与**中英双语规范**。
 Please read [docs/harmony-uvc-monitor-spec.md](docs/harmony-uvc-monitor-spec.md) first for latency budgets, module boundaries, review checklist, and **bilingual documentation/comment conventions**.
+
+## 开发与审核流程 / Git Workflow & PR Policy
+
+1. **禁止直接向 `main` 推送代码 / Never push directly to `main`**：所有开发必须在独立分支进行（如 `feat/uvc-core`、`feat/harmony-usb-skeleton`、`fix/...`）。
+2. **提交 Pull Request / Open a PR**：每个里程碑或功能完成后，向 `main` 发起 PR，并附上改动说明（中英双语）与编译/测试结果。
+3. **等待审核后合并 / Review Before Merge**：所有 PR 必须由 **氖猫（Antigravity）** 审核通过（确认无延迟堆积、线程安全与内存泄漏问题）后，才允许合并进 `main`。
