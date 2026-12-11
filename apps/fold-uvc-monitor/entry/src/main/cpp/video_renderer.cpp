@@ -374,8 +374,14 @@ bool VideoRenderer::DecodeMjpegToTexture(const uint8_t* jpeg, size_t size, uint3
   }
   OH_DecodingOptions_SetPixelFormat(options, PIXEL_FORMAT_RGBA_8888);
   OH_PixelmapNative* pixelmap = nullptr;
-  const Image_ErrorCode decode_rc =
-      OH_ImageSourceNative_CreatePixelmap(source, options, &pixelmap);
+  // Force shared-memory pixelmaps: the default AUTO allocator can pick the
+  // DMA/hardware JPEG path, which fails on this SoC (JPEGDEC ioctl error) and
+  // then costs ~400 ms per frame. Shared memory keeps decoding on the CPU path.
+  // 强制共享内存 PixelMap：默认 AUTO 分配器可能选择 DMA/硬件 JPEG 通路，本 SoC
+  // 上该通路 ioctl 失败（JPEGDEC 报错）并导致每帧约 400 ms；共享内存保持在
+  // CPU 解码路径。
+  const Image_ErrorCode decode_rc = OH_ImageSourceNative_CreatePixelmapUsingAllocator(
+      source, options, IMAGE_ALLOCATOR_TYPE_SHARE_MEMORY, &pixelmap);
   OH_DecodingOptions_Release(options);
   OH_ImageSourceNative_Release(source);
   if (decode_rc != IMAGE_SUCCESS || pixelmap == nullptr) {
