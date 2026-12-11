@@ -3,6 +3,9 @@
 
 #include <cstdint>
 #include <cstring>
+
+#include <uvc/descriptor_parser.h>
+#include <uvc/stream_control.h>
 #include <mutex>
 #include <vector>
 
@@ -230,6 +233,65 @@ napi_value NapiSetVolume(napi_env env, napi_callback_info info) {
   return undef;
 }
 
+napi_value NapiPrepareSession(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value args[1]{};
+  napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+  napi_value obj;
+  napi_create_object(env, &obj);
+  void* buf_data = nullptr;
+  size_t buf_len = 0;
+  if (argc < 1 ||
+      napi_get_arraybuffer_info(env, args[0], &buf_data, &buf_len) != napi_ok ||
+      buf_data == nullptr || buf_len < 9) {
+    napi_value f;
+    napi_get_boolean(env, false, &f);
+    napi_set_named_property(env, obj, "ok", f);
+    return obj;
+  }
+  std::vector<uint8_t> raw(static_cast<const uint8_t*>(buf_data),
+                           static_cast<const uint8_t*>(buf_data) + buf_len);
+  // Resync past an 18-byte device descriptor prefix, same as the USB loop.
+  // 与 USB 循环一致：跳过 18 字节设备描述符前缀。
+  size_t desc_off = 0;
+  if (raw.size() >= 20 && raw[0] == 18 && raw[1] == 0x01 && raw[18] == 9 && raw[19] == 0x02) {
+    desc_off = 18;
+  }
+  uvc::UsbConfigurationDescription parsed;
+  const uvc::ParseStatus ps =
+      uvc::DescriptorParser::Parse(raw.data() + desc_off, raw.size() - desc_off, &parsed);
+  OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
+               "prepareSession len=%{public}d parse=%{public}d", static_cast<int>(raw.size()),
+               static_cast<int>(ps));
+  if (ps != uvc::ParseStatus::kOk) {
+    napi_value f;
+    napi_get_boolean(env, false, &f);
+    napi_set_named_property(env, obj, "ok", f);
+    return obj;
+  }
+  const uvc::VideoSelection sel = uvc::StreamSelector::SelectVideoStream(parsed);
+  OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
+               "prepareSession select valid=%{public}d iface=%{public}u", sel.valid ? 1 : 0,
+               static_cast<unsigned>(sel.interfaceNumber));
+  napi_value okv;
+  napi_get_boolean(env, sel.valid, &okv);
+  napi_set_named_property(env, obj, "ok", okv);
+  napi_value ifacev;
+  napi_create_uint32(env, sel.interfaceNumber, &ifacev);
+  napi_set_named_property(env, obj, "interfaceNumber", ifacev);
+  const uvc::StreamControlBlock probe = sel.ToProbeControl(uvc::kStreamControlSizeUvc10);
+  uint8_t ctrl[48]{};
+  const size_t ctrl_len = uvc::EncodeStreamControl(probe, ctrl, sizeof(ctrl));
+  void* out = nullptr;
+  napi_value ab;
+  napi_create_arraybuffer(env, ctrl_len, &out, &ab);
+  if (out != nullptr) {
+    std::memcpy(out, ctrl, ctrl_len);
+  }
+  napi_set_named_property(env, obj, "probeData", ab);
+  return obj;
+}
+
 napi_value NapiPushVideoBytes(napi_env env, napi_callback_info info) {
   size_t argc = 1;
   napi_value args[1]{};
@@ -282,6 +344,8 @@ static napi_value Init(napi_env env, napi_value exports) {
   napi_property_descriptor desc[] = {
       {"startSession", nullptr, NapiStartSession, nullptr, nullptr, nullptr, napi_default, nullptr},
       {"stopSession", nullptr, NapiStopSession, nullptr, nullptr, nullptr, napi_default, nullptr},
+      {"prepareSession", nullptr, NapiPrepareSession, nullptr, nullptr, nullptr, napi_default,
+       nullptr},
       {"pushVideoBytes", nullptr, NapiPushVideoBytes, nullptr, nullptr, nullptr, napi_default,
        nullptr},
       {"setAspectMode", nullptr, NapiSetAspectMode, nullptr, nullptr, nullptr, napi_default, nullptr},

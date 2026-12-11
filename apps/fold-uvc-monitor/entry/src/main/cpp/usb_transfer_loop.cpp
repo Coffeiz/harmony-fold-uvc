@@ -154,18 +154,17 @@ bool UsbTransferLoop::Start(int usb_fd, uint64_t ddk_device_id, bool push_mode,
 
   // Bounded hex head dump for on-device debugging (first 64 bytes).
   // 有界的十六进制头部转储，便于真机调试（前 64 字节）。
-  {
+  for (size_t chunk_start = 0; chunk_start < desc_length && chunk_start < 1304; chunk_start += 64) {
     char hex[3 * 64 + 1] = {0};
-    const size_t dump_len = desc_length < 64 ? desc_length : 64;
+    const size_t dump_len = (desc_length - chunk_start) < 64 ? (desc_length - chunk_start) : 64;
     static const char* kHexDigits = "0123456789abcdef";
     for (size_t i = 0; i < dump_len; ++i) {
-      hex[i * 3] = kHexDigits[(desc_data[i] >> 4) & 0x0F];
-      hex[i * 3 + 1] = kHexDigits[desc_data[i] & 0x0F];
+      hex[i * 3] = kHexDigits[(desc_data[chunk_start + i] >> 4) & 0x0F];
+      hex[i * 3 + 1] = kHexDigits[desc_data[chunk_start + i] & 0x0F];
       hex[i * 3 + 2] = (i + 1 == dump_len) ? '\0' : ' ';
     }
     OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
-                 "config descriptor len=%{public}d head=%{public}s",
-                 static_cast<int>(desc_length), hex);
+                 "desc[%{public}d..] %{public}s", static_cast<int>(chunk_start), hex);
   }
 
   const uvc::ParseStatus st = uvc::DescriptorParser::Parse(
@@ -324,28 +323,45 @@ void UsbTransferLoop::TransferLoop(int usb_fd, uvc::UsbConfigurationDescription 
                  static_cast<unsigned>(video_sel.interfaceNumber), errno);
   }
 
-  // Negotiate VS_PROBE_CONTROL & VS_COMMIT_CONTROL.
-  // 协商 VS_PROBE_CONTROL 与 VS_COMMIT_CONTROL。
+  // Negotiate VS_PROBE_CONTROL & VS_COMMIT_CONTROL on the raw fd. In push mode
+  // the ArkTS side performs the same requests via usbManager.controlTransfer.
+  // 在原始 fd 上协商 VS_PROBE_CONTROL 与 VS_COMMIT_CONTROL。push 模式下由
+  // ArkTS 侧通过 usbManager.controlTransfer 完成同样的请求。
   uvc::StreamControlBlock probe = video_sel.ToProbeControl(uvc::kStreamControlSizeUvc10);
   uint8_t ctrl_buf[48]{};
+  uvc::StreamControlBlock negotiated = probe;
+  if (!push_mode_) {
   const size_t ctrl_len = uvc::EncodeStreamControl(probe, ctrl_buf, sizeof(ctrl_buf));
 
-  UsbControlTransfer(usb_fd, uvc::kUsbReqTypeClassInterfaceOut, uvc::kUvcSetCur,
-                     static_cast<uint16_t>(uvc::kVsProbeControl << 8),
-                     video_sel.interfaceNumber, ctrl_buf,
-                     static_cast<uint16_t>(ctrl_len), 1000);
+  const int set_probe_rc =
+      UsbControlTransfer(usb_fd, uvc::kUsbReqTypeClassInterfaceOut, uvc::kUvcSetCur,
+                         static_cast<uint16_t>(uvc::kVsProbeControl << 8),
+                         video_sel.interfaceNumber, ctrl_buf,
+                         static_cast<uint16_t>(ctrl_len), 1000);
+  const int probe_errno = errno;
   const int got = UsbControlTransfer(usb_fd, uvc::kUsbReqTypeClassInterfaceIn, uvc::kUvcGetCur,
                                      static_cast<uint16_t>(uvc::kVsProbeControl << 8),
                                      video_sel.interfaceNumber, ctrl_buf,
                                      static_cast<uint16_t>(ctrl_len), 1000);
-  uvc::StreamControlBlock negotiated = probe;
+  const int get_probe_errno = errno;
+  OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
+               "probe: set_rc=%{public}d(errno=%{public}d) get_rc=%{public}d(errno=%{public}d)",
+               set_probe_rc, probe_errno, got, get_probe_errno);
   if (got >= 26) {
     uvc::DecodeStreamControl(ctrl_buf, static_cast<size_t>(got), &negotiated);
   }
-  UsbControlTransfer(usb_fd, uvc::kUsbReqTypeClassInterfaceOut, uvc::kUvcSetCur,
-                     static_cast<uint16_t>(uvc::kVsCommitControl << 8),
-                     video_sel.interfaceNumber, ctrl_buf,
-                     static_cast<uint16_t>(got >= 26 ? got : static_cast<int>(ctrl_len)), 1000);
+  const int commit_rc =
+      UsbControlTransfer(usb_fd, uvc::kUsbReqTypeClassInterfaceOut, uvc::kUvcSetCur,
+                         static_cast<uint16_t>(uvc::kVsCommitControl << 8),
+                         video_sel.interfaceNumber, ctrl_buf,
+                         static_cast<uint16_t>(got >= 26 ? got : static_cast<int>(ctrl_len)), 1000);
+  OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
+               "commit: set_rc=%{public}d(errno=%{public}d) frame=%{public}u interval=%{public}u payload=%{public}u",
+               commit_rc, errno, static_cast<unsigned>(negotiated.dwMaxVideoFrameSize),
+               static_cast<unsigned>(negotiated.dwFrameInterval),
+               static_cast<unsigned>(negotiated.dwMaxPayloadTransferSize));
+
+  }
 
   const uvc::VideoStreamingInterface* vs_iface = nullptr;
   for (const auto& vs : parsed.videoStreaming) {
@@ -362,10 +378,19 @@ void UsbTransferLoop::TransferLoop(int usb_fd, uvc::UsbConfigurationDescription 
 
   const uvc::AltSettingSelection alt_sel =
       uvc::StreamSelector::SelectAltSetting(*vs_iface, negotiated.dwMaxPayloadTransferSize);
-  if (!alt_sel.valid || !SetAltSetting(usb_fd, video_sel.interfaceNumber, alt_sel.altSetting)) {
+  // In push mode the interface is owned by usbManager; SET_INTERFACE via
+  // ioctl is not permitted. Bulk streaming uses the default alt setting 0.
+  // push 模式下接口由 usbManager 持有，ioctl 的 SET_INTERFACE 不被允许；
+  // 批量流使用默认备用设置 0。
+  const bool alt_ok = push_mode_ ? alt_sel.valid
+                                 : SetAltSetting(usb_fd, video_sel.interfaceNumber,
+                                                 alt_sel.altSetting);
+  if (!alt_sel.valid || !alt_ok) {
     OH_LOG_Print(LOG_APP, LOG_ERROR, kLogDomain, kLogTag,
                  "Failed to select/set video alt setting");
-    ReleaseInterface(usb_fd, video_sel.interfaceNumber);
+    if (!push_mode_) {
+      ReleaseInterface(usb_fd, video_sel.interfaceNumber);
+    }
     running_.store(false, std::memory_order_release);
     return;
   }
@@ -399,6 +424,29 @@ void UsbTransferLoop::TransferLoop(int usb_fd, uvc::UsbConfigurationDescription 
   emit_ctx.renderer = renderer_;
   emit_ctx.stats = stats_;
   emit_ctx.videoSel = video_sel;
+
+  if (push_mode_) {
+    // Close the usbfs fd after negotiation: keeping it open makes usb_service
+    // reject bulk transfers on the same interface with EBUSY.
+    // 协商完成后关闭 usbfs fd：保持打开会让 usb_service 对同接口的批量传输
+    // 返回 EBUSY。之后由 ArkTS 批量泵负责收流。
+    close(usb_fd);
+    OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
+                 "push mode active: usbfs fd closed, waiting on ArkTS pump");
+    pollfd wake_fds[1]{};
+    wake_fds[0].fd = wake_event_fd_;
+    wake_fds[0].events = POLLIN;
+    while (running_.load(std::memory_order_acquire)) {
+      const int pr = poll(wake_fds, 1, 200);
+      if (pr < 0 && errno != EINTR) {
+        break;
+      }
+      if ((wake_fds[0].revents & POLLIN) != 0 || !running_.load(std::memory_order_acquire)) {
+        break;
+      }
+    }
+    return;
+  }
 
   // Optional UAC audio setup. / 可选 UAC 音频流配置。
   bool audio_claimed = false;

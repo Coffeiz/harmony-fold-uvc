@@ -10,6 +10,12 @@ export interface PipelineStats {
 
 export const startSession: (usbFd: number, busNum: number, devNum: number, rawConfigDescriptor: ArrayBuffer, pushMode: boolean) => boolean;
 export const stopSession: () => void;
+export interface PreparedSession {
+  ok: boolean;
+  interfaceNumber: number;
+  probeData: ArrayBuffer;
+}
+export const prepareSession: (rawConfigDescriptor: ArrayBuffer) => PreparedSession;
 export const pushVideoBytes: (payload: ArrayBuffer) => boolean;
 export const setAspectMode: (mode: number) => void;
 export const setPseudoHdr: (strength: number) => void;

@@ -25,6 +25,8 @@ export class UsbDeviceHelper {
   private activePipe: usbManager.USBDevicePipe | null = null;
   private claimedInterfaces: Array<usbManager.USBInterface> = [];
   private bulkPumping: boolean = false;
+  private bulkSessionId: number = 0;
+  private connectInFlight: boolean = false;
   private lastBulkBytes: number = 0;
   private activeDeviceName: string = '';
   private subscriber: commonEventManager.CommonEventSubscriber | null = null;
@@ -77,6 +79,24 @@ export class UsbDeviceHelper {
   }
 
   public async connectFirstUvcDevice(): Promise<boolean> {
+    // Serialize connection attempts: the attach event and the initial scan can
+    // fire concurrently, and two pumps on one bulk endpoint make every
+    // submit fail with EBUSY.
+    // 串行化连接流程：插入事件与首次扫描可能并发触发，而同一批量端点上的两个
+    // 泵会使每次提交都返回 EBUSY。
+    if (this.connectInFlight) {
+      hilog.info(DOMAIN, TAG, 'connect already in flight, skipping duplicate attempt');
+      return false;
+    }
+    this.connectInFlight = true;
+    try {
+      return await this.connectInner();
+    } finally {
+      this.connectInFlight = false;
+    }
+  }
+
+  private async connectInner(): Promise<boolean> {
     const uvcDevices = this.findUvcDevices();
     if (uvcDevices.length === 0) {
       this.emitStatus(false, '', 0, 0, '未检测到 USB UVC 采集卡 / No UVC device detected');
@@ -93,13 +113,17 @@ export class UsbDeviceHelper {
     this.disconnect();
 
     try {
-      if (!usbManager.hasRight(dev.name)) {
-        const granted = await usbManager.requestRight(dev.name);
-        if (!granted) {
-          this.emitStatus(false, dev.name, dev.vendorId, dev.productId,
-            '未获得 USB 访问授权 / USB permission denied');
-          return false;
-        }
+      // Always request the temporary device access right: hasRight() can be
+      // true while the current pipe has no session right yet (error 88080488
+      // on claim/transfer otherwise).
+      // 始终显式申请设备临时访问权限：hasRight() 为真并不代表当前管道已获得
+      // 会话授权（否则 claim/传输会报 88080488）。
+      const granted = await usbManager.requestRight(dev.name);
+      hilog.info(DOMAIN, TAG, 'requestRight = %{public}s', String(granted));
+      if (!granted) {
+        this.emitStatus(false, dev.name, dev.vendorId, dev.productId,
+          '未获得 USB 访问授权 / USB permission denied');
+        return false;
       }
 
       const pipe = usbManager.connectDevice(dev);
@@ -126,9 +150,17 @@ export class UsbDeviceHelper {
       // 在此声明（仅靠 USBDEVFS_CLAIMINTERFACE ioctl 时批量端点会报 EPROTO）。
       // 这里声明当前配置的全部接口。
       this.claimedInterfaces = [];
-      const activeConfig = dev.configs[0];
-      if (activeConfig && activeConfig.interfaces) {
-        for (const iface of activeConfig.interfaces) {
+      for (let ci = 0; ci < dev.configs.length; ci++) {
+        const cfg = dev.configs[ci];
+        hilog.info(DOMAIN, TAG, 'config[%{public}d] id=%{public}d ifaces=%{public}d',
+                   ci, cfg.id, cfg.interfaces ? cfg.interfaces.length : -1);
+        if (!cfg.interfaces) {
+          continue;
+        }
+        for (const iface of cfg.interfaces) {
+          hilog.info(DOMAIN, TAG, '  iface id=%{public}d cls=%{public}d sub=%{public}d eps=%{public}d',
+                     iface.id, iface.clazz, iface.subClass ?? -1,
+                     iface.endpoints ? iface.endpoints.length : -1);
           try {
             const claimRet = usbManager.claimInterface(pipe, iface, true);
             hilog.info(DOMAIN, TAG, 'claimInterface id=%{public}d ret=%{public}d',
@@ -144,6 +176,47 @@ export class UsbDeviceHelper {
       // Copy into a tightly-sized ArrayBuffer for NAPI transfer.
       // 拷贝到精确长度的 ArrayBuffer 传给 NAPI 层。
       const descCopy = rawDesc.slice(0);
+      // UVC Probe/Commit must run through usbManager (the raw usbfs fd cannot
+      // issue class control requests while usbManager owns the interface).
+      // UVC Probe/Commit 必须经 usbManager 下发（usbManager 持有接口时原始
+      // usbfs fd 无法发起类控制请求）。
+      const prepared = nativeMonitor.prepareSession(descCopy.buffer);
+      if (prepared.ok) {
+        const baseParams: usbManager.USBControlParams = {
+          reqType: usbManager.USBControlRequestType.USB_REQUEST_TYPE_CLASS,
+          target: usbManager.USBRequestTargetType.USB_REQUEST_TARGET_INTERFACE,
+          request: 0x01, // SET_CUR
+          value: 0x0100, // VS_PROBE_CONTROL
+          index: prepared.interfaceNumber,
+          data: new Uint8Array(prepared.probeData),
+        };
+        const setProbe = await usbManager.controlTransfer(pipe, baseParams, 1000);
+        const negotiated = new Uint8Array(26);
+        const getProbeParams: usbManager.USBControlParams = {
+          reqType: usbManager.USBControlRequestType.USB_REQUEST_TYPE_CLASS,
+          target: usbManager.USBRequestTargetType.USB_REQUEST_TARGET_INTERFACE,
+          request: 0x81, // GET_CUR
+          value: 0x0100,
+          index: prepared.interfaceNumber,
+          data: negotiated,
+        };
+        const getProbe = await usbManager.controlTransfer(pipe, getProbeParams, 1000);
+        const commitParams: usbManager.USBControlParams = {
+          reqType: usbManager.USBControlRequestType.USB_REQUEST_TYPE_CLASS,
+          target: usbManager.USBRequestTargetType.USB_REQUEST_TARGET_INTERFACE,
+          request: 0x01, // SET_CUR
+          value: 0x0200, // VS_COMMIT_CONTROL
+          index: prepared.interfaceNumber,
+          data: getProbe >= 26 ? negotiated : new Uint8Array(prepared.probeData),
+        };
+        const setCommit = await usbManager.controlTransfer(pipe, commitParams, 1000);
+        hilog.info(DOMAIN, TAG,
+                   'uvc probe/commit: set=%{public}d get=%{public}d commit=%{public}d',
+                   setProbe, getProbe, setCommit);
+      } else {
+        hilog.warn(DOMAIN, TAG, 'prepareSession failed, skipping probe/commit');
+      }
+
       const started = nativeMonitor.startSession(usbFd, dev.busNum, dev.devAddress, descCopy.buffer, true);
       if (!started) {
         usbManager.closePipe(pipe);
@@ -183,21 +256,28 @@ export class UsbDeviceHelper {
     hilog.info(DOMAIN, TAG, 'bulk pump start endpoint=0x%{public}x mps=%{public}d',
                bulkEp.address, bulkEp.maxPacketSize);
     this.bulkPumping = true;
+    const session = ++this.bulkSessionId;
     const chunk = new Uint8Array(16384);
     const loop = async (): Promise<void> => {
-      while (this.bulkPumping && this.activePipe === pipe) {
+      let attempts = 0;
+      while (this.bulkPumping && this.bulkSessionId === session && this.activePipe === pipe) {
         try {
           const n = await usbManager.bulkTransfer(pipe, bulkEp, chunk, 200);
           if (n > 0) {
             this.lastBulkBytes += n;
             nativeMonitor.pushVideoBytes(chunk.buffer.slice(0, n));
+          } else if (attempts < 3) {
+            hilog.info(DOMAIN, TAG, 'bulkTransfer returned %{public}d', n);
           }
         } catch (e) {
           hilog.warn(DOMAIN, TAG, 'bulkTransfer error: %{public}s', JSON.stringify(e));
           break;
         }
+        attempts++;
       }
-      hilog.info(DOMAIN, TAG, 'bulk pump stopped total=%{public}d', this.lastBulkBytes);
+      hilog.info(DOMAIN, TAG,
+                 'bulk pump stopped session=%{public}d attempts=%{public}d total=%{public}d',
+                 session, attempts, this.lastBulkBytes);
     };
     void loop();
   }
@@ -206,22 +286,23 @@ export class UsbDeviceHelper {
     if (!dev.configs || dev.configs.length === 0) {
       return null;
     }
-    const cfg = dev.configs[0];
-    if (!cfg.interfaces) {
-      return null;
-    }
-    for (const iface of cfg.interfaces) {
+    for (const cfg of dev.configs) {
+      if (!cfg.interfaces) {
+        continue;
+      }
+      for (const iface of cfg.interfaces) {
       if (iface.clazz !== USB_CLASS_VIDEO) {
         continue;
       }
       if (!iface.endpoints) {
         continue;
       }
-      for (const ep of iface.endpoints) {
-        // direction IN and bulk transfer type (attributes & 0x03 == 0x02)
-        if (ep.direction === usbManager.USBRequestDirection.USB_REQUEST_DIR_FROM_DEVICE &&
-            (ep.attributes & 0x3) === 0x2) {
-          return ep;
+        for (const ep of iface.endpoints) {
+          // direction IN and bulk transfer type (attributes & 0x03 == 0x02)
+          if (ep.direction === usbManager.USBRequestDirection.USB_REQUEST_DIR_FROM_DEVICE &&
+              (ep.attributes & 0x3) === 0x2) {
+            return ep;
+          }
         }
       }
     }
@@ -232,6 +313,7 @@ export class UsbDeviceHelper {
     // Always stop native threads before closing the USB pipe fd!
     // 必须先停止 Native 线程并释放接口，再关闭 USB pipe！
     this.bulkPumping = false;
+    this.bulkSessionId++;
     nativeMonitor.stopSession();
     if (this.activePipe !== null) {
       for (const iface of this.claimedInterfaces) {
