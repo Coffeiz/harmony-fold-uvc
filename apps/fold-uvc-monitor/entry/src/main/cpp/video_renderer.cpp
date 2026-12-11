@@ -359,6 +359,7 @@ bool VideoRenderer::DecodeMjpegToTexture(const uint8_t* jpeg, size_t size, uint3
   if (jpeg == nullptr || size == 0) {
     return false;
   }
+  const int64_t decode_start_ns = NowSteadyNs();
   OH_ImageSourceNative* source = nullptr;
   if (OH_ImageSourceNative_CreateFromData(const_cast<uint8_t*>(jpeg), size, &source) !=
           IMAGE_SUCCESS ||
@@ -417,6 +418,13 @@ bool VideoRenderer::DecodeMjpegToTexture(const uint8_t* jpeg, size_t size, uint3
     OH_PixelmapImageInfo_Release(info);
   }
   OH_PixelmapNative_Release(pixelmap);
+  static uint64_t decode_count = 0;
+  if (++decode_count % 20 == 1) {
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0xFF00, "FoldUvcVideo",
+                 "mjpeg decode %{public}llu took %{public}lld us",
+                 static_cast<unsigned long long>(decode_count),
+                 static_cast<long long>((NowSteadyNs() - decode_start_ns) / 1000));
+  }
   (void)width;
   (void)height;
   return ok;
