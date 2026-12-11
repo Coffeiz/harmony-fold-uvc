@@ -384,7 +384,15 @@ bool VideoRenderer::DecodeMjpegToTexture(const uint8_t* jpeg, size_t size, uint3
       source, options, IMAGE_ALLOCATOR_TYPE_SHARE_MEMORY, &pixelmap);
   OH_DecodingOptions_Release(options);
   OH_ImageSourceNative_Release(source);
+  static uint64_t diag_attempts = 0;
+  static uint64_t diag_fails = 0;
+  ++diag_attempts;
   if (decode_rc != IMAGE_SUCCESS || pixelmap == nullptr) {
+    ++diag_fails;
+    OH_LOG_Print(LOG_APP, LOG_WARN, 0xFF00, "FoldUvcVideo",
+                 "mjpeg decode fail rc=%{public}d attempts=%{public}llu fails=%{public}llu",
+                 static_cast<int>(decode_rc), static_cast<unsigned long long>(diag_attempts),
+                 static_cast<unsigned long long>(diag_fails));
     return false;
   }
 
@@ -425,11 +433,15 @@ bool VideoRenderer::DecodeMjpegToTexture(const uint8_t* jpeg, size_t size, uint3
   }
   OH_PixelmapNative_Release(pixelmap);
   static uint64_t decode_count = 0;
-  if (++decode_count % 20 == 1) {
+  ++decode_count;
+  if (decode_count % 60 == 1) {
     OH_LOG_Print(LOG_APP, LOG_INFO, 0xFF00, "FoldUvcVideo",
-                 "mjpeg decode %{public}llu took %{public}lld us",
+                 "mjpeg decode %{public}llu took %{public}lld us ok=%{public}d "
+                 "attempts=%{public}llu fails=%{public}llu",
                  static_cast<unsigned long long>(decode_count),
-                 static_cast<long long>((NowSteadyNs() - decode_start_ns) / 1000));
+                 static_cast<long long>((NowSteadyNs() - decode_start_ns) / 1000), ok ? 1 : 0,
+                 static_cast<unsigned long long>(diag_attempts),
+                 static_cast<unsigned long long>(diag_fails));
   }
   (void)width;
   (void)height;

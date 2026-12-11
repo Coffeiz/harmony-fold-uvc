@@ -265,12 +265,17 @@ export class UsbDeviceHelper {
                bulkEp.address, bulkEp.maxPacketSize);
     this.bulkPumping = true;
     const session = ++this.bulkSessionId;
-    // Uncompressed YUY2 at 720p30 needs ~55 MB/s. A single in-flight 16 KiB
-    // bulk request is IPC-latency bound (~9 MB/s observed), so keep a small
-    // pool of concurrent requests to saturate the link.
-    // 720p30 未压缩 YUY2 约需 55 MB/s；单个在途 16 KiB 请求受 IPC 往返延迟限制
-    // （实测约 9 MB/s），因此维持多个并发请求以跑满链路。
-    const maxInFlight = 6;
+    // 1080p60 MJPEG only needs ~3 MB/s, well within what a single in-flight
+    // 16 KiB bulk request sustains (~9 MB/s measured). Keep exactly one
+    // request in flight: concurrent submissions can deliver completions out of
+    // order, which scrambles MJPEG byte order and shows up as flickering.
+    // Only raise this for uncompressed YUY2 (55 MB/s), where ordering must be
+    // restored explicitly.
+    // 1080p60 MJPEG 仅需约 3 MB/s，单个在途 16 KiB 请求实测可达约 9 MB/s，
+    // 完全够用。这里严格保持 1 个在途请求：并发提交可能导致完成回调乱序，
+    // 打乱 MJPEG 字节顺序并表现为画面闪烁。只有未压缩 YUY2（55 MB/s）才需要
+    // 提高并发，且必须显式恢复顺序。
+    const maxInFlight = 1;
     let inFlight = 0;
     let attempts = 0;
     const pump = (): void => {
