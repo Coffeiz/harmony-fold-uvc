@@ -1,0 +1,44 @@
+# Continuous integration for the pure C++ packages.
+# 纯 C++ 包的持续集成。
+# Runs on GitHub-hosted runners (ubuntu-latest) so that unit tests are
+# executed and their results are visible on every PR — required by the
+# "verify before claiming" review rule.
+# 在 GitHub 托管 Runner（ubuntu-latest）上运行单元测试，测试结果直接展示在每个 PR
+# 上 —— 满足"先验证再声明"的审核红线。
+
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  uvc-core:
+    name: uvc-core build & tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: >
+          cmake -S packages/uvc-core -B build/uvc-core
+          -DCMAKE_BUILD_TYPE=Release -DUVC_CORE_BUILD_TESTS=ON
+      - name: Build
+        run: cmake --build build/uvc-core --parallel
+      - name: Test
+        run: ctest --test-dir build/uvc-core --output-on-failure
+
+  gl-shaders:
+    name: gl-shaders build & sanity tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: >
+          cmake -S packages/gl-shaders -B build/gl-shaders
+          -DCMAKE_BUILD_TYPE=Release -DGL_SHADERS_BUILD_TESTS=ON
+      - name: Build
+        run: cmake --build build/gl-shaders --parallel
+      - name: Test
+        run: ctest --test-dir build/gl-shaders --output-on-failure
