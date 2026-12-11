@@ -215,9 +215,8 @@ bool VideoRenderer::InitEgl() {
     return false;
   }
 
-  // Disable swap-interval queueing delay if driver allows; keeps OLED display
-  // tightly paced without multi-frame swapchain buildup.
-  // 尽量减少交换链排队延迟（视驱动支持而定）。
+  // Throttle swaps to the display refresh so presents are vsync-aligned.
+  // 将交换节流到屏幕刷新率，保证呈现与 Vsync 对齐。
   eglSwapInterval(display, 1);
 
   egl_display_ = display;
@@ -407,23 +406,48 @@ bool VideoRenderer::DecodeMjpegToTexture(const uint8_t* jpeg, size_t size, uint3
     OH_PixelmapImageInfo_GetHeight(info, &pm_h);
     OH_PixelmapImageInfo_GetRowStride(info, &row_stride);
     void* pixels = nullptr;
-    if (pm_w > 0 && pm_h > 0 && row_stride > 0 &&
+    if (pm_w > 0 && pm_h > 0 && row_stride >= pm_w * 4u &&
         OH_PixelmapNative_AccessPixels(pixelmap, &pixels) == IMAGE_SUCCESS &&
         pixels != nullptr) {
+      // Copy into a private ping-pong buffer before the PixelMap is released so
+      // a deferred/asynchronous GL upload cannot read memory the decoder has
+      // already recycled (which shows up as horizontal band tearing).
+      // 在上传前先拷贝到私有双缓冲，避免 GL 异步上传读到解码器已回收的共享
+      // 内存（表现为横向条带撕裂）。
+      const size_t dst_stride = static_cast<size_t>(pm_w) * 4u;
+      const size_t dst_size = dst_stride * pm_h;
+      const uint32_t buf_index = upload_buf_index_ ^ 1u;
+      std::vector<uint8_t>& dst = upload_buf_[buf_index];
+      if (dst.size() != dst_size) {
+        dst.resize(dst_size);
+      }
+      if (row_stride == dst_stride) {
+        std::memcpy(dst.data(), pixels, dst_size);
+      } else {
+        for (uint32_t row = 0; row < pm_h; ++row) {
+          std::memcpy(dst.data() + static_cast<size_t>(row) * dst_stride,
+                      static_cast<const uint8_t*>(pixels) +
+                          static_cast<size_t>(row) * row_stride,
+                      dst_stride);
+        }
+      }
+      upload_buf_index_ = buf_index;
+      upload_buf_w_ = pm_w;
+      upload_buf_h_ = pm_h;
+
       glActiveTexture(GL_TEXTURE0);
       glBindTexture(GL_TEXTURE_2D, tex_input_);
       glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-      glPixelStorei(GL_UNPACK_ROW_LENGTH, static_cast<GLint>(row_stride / 4u));
+      glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
       if (tex_width_ != pm_w || tex_height_ != pm_h) {
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, static_cast<GLsizei>(pm_w),
-                     static_cast<GLsizei>(pm_h), 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+                     static_cast<GLsizei>(pm_h), 0, GL_RGBA, GL_UNSIGNED_BYTE, dst.data());
         tex_width_ = pm_w;
         tex_height_ = pm_h;
       } else {
         glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, static_cast<GLsizei>(pm_w),
-                        static_cast<GLsizei>(pm_h), GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+                        static_cast<GLsizei>(pm_h), GL_RGBA, GL_UNSIGNED_BYTE, dst.data());
       }
-      glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
       OH_PixelmapNative_UnaccessPixels(pixelmap);
       ok = true;
     }
@@ -569,10 +593,11 @@ void VideoRenderer::RenderFrame(const FrameHandle& handle, const uint8_t* data) 
     // blit（无特效时 CRT 强度 0 即恒等变换）。
     if (!DecodeMjpegToTexture(data, static_cast<size_t>(handle.size), handle.width,
                               handle.height)) {
-      glBindFramebuffer(GL_FRAMEBUFFER, 0);
-      glViewport(0, 0, static_cast<GLsizei>(view_w), static_cast<GLsizei>(view_h));
-      glClearColor(0.02f, 0.02f, 0.04f, 1.0f);
-      glClear(GL_COLOR_BUFFER_BIT);
+      // Keep the last successfully presented frame instead of flashing a dark
+      // clear on a transient decode failure.
+      // 解码偶发失败时保留上一帧，避免黑闪。
+      glBindVertexArray(0);
+      return;
     } else {
       const bool need_offscreen = use_hdr || use_crt;
       if (need_offscreen) {

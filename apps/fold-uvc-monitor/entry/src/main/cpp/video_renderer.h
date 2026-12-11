@@ -94,9 +94,15 @@ class VideoRenderer {
   uint32_t tex_width_ = 0;
   uint32_t tex_height_ = 0;
 
-  // Scratch RGBA buffer when decoding MJPEG frames (if software fallback).
-  // MJPEG 解码的复用暂存 RGBA 缓冲（仅在需要时于渲染线程内扩展）。
-  std::vector<uint8_t> mjpeg_rgba_scratch_;
+  // Ping-pong staging buffers for MJPEG RGBA uploads. The decode PixelMap is
+  // released right after this function returns; a private copy keeps the GL
+  // upload independent of decoder-owned shared memory.
+  // MJPEG RGBA 上传用的双缓冲暂存区。解码 PixelMap 在本函数返回后即释放，
+  // 私有拷贝可保证 GL 上传不再依赖解码器共享内存。
+  std::vector<uint8_t> upload_buf_[2];
+  uint32_t upload_buf_index_ = 0;
+  uint32_t upload_buf_w_ = 0;
+  uint32_t upload_buf_h_ = 0;
 };
 
 }  // namespace monitor

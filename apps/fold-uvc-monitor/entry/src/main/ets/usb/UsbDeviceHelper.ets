@@ -26,6 +26,7 @@ export class UsbDeviceHelper {
   private claimedInterfaces: Array<usbManager.USBInterface> = [];
   private bulkPumping: boolean = false;
   private bulkSessionId: number = 0;
+  private lastAutoReconnectMs: number = 0;
   private connectInFlight: boolean = false;
   private lastBulkBytes: number = 0;
   private activeDeviceName: string = '';
@@ -53,17 +54,18 @@ export class UsbDeviceHelper {
         }
         if (data.event === commonEventManager.Support.COMMON_EVENT_USB_DEVICE_ATTACHED) {
           hilog.info(DOMAIN, TAG, 'USB device attached, probing...');
+          // A re-plug leaves the old pipe dead but still referenced; force a
+          // clean teardown so Probe/Commit and the bulk pump restart.
+          // 重新插拔后旧管道已失效但仍被引用；先强制清理，再重新 Probe/Commit
+          // 并启动收流泵。
+          this.disconnect();
           void this.connectFirstUvcDevice();
         } else if (data.event === commonEventManager.Support.COMMON_EVENT_USB_DEVICE_DETACHED) {
           hilog.info(DOMAIN, TAG, 'USB device detached, stopping session...');
-          // Re-verify whether our active device is still present.
-          // 检查当前在用设备是否已拔出。
-          const stillPresent = this.findUvcDevices().some(
-            (d) => d.name === this.activeDeviceName
-          );
-          if (!stillPresent) {
-            this.disconnect();
-          }
+          // Always tear down on detach: a half-dead pipe would otherwise make
+          // every subsequent bulk transfer time out.
+          // 拔出时总是清理会话：残留的半死管道会让后续批量传输全部超时。
+          this.disconnect();
         }
       });
     });
@@ -225,6 +227,28 @@ export class UsbDeviceHelper {
         hilog.warn(DOMAIN, TAG, 'prepareSession failed, skipping probe/commit');
       }
 
+      // Re-apply the streaming alternate setting. After an abnormal session end
+      // the card keeps its bulk FIFO idle until SET_INTERFACE is issued again,
+      // which otherwise makes every subsequent bulk request time out.
+      // 重新下发流接口的备用设置。异常结束会话后，采集卡的批量 FIFO 会保持空闲，
+      // 直到再次 SET_INTERFACE；否则后续所有批量请求都会超时。
+      let vsIface: usbManager.USBInterface | null = null;
+      for (const iface of this.claimedInterfaces) {
+        if (iface.clazz === USB_CLASS_VIDEO && iface.subClass === 2) {
+          vsIface = iface;
+          break;
+        }
+      }
+      if (vsIface !== null) {
+        try {
+          vsIface.alternateSetting = 0;
+          const setAltRet = usbManager.setInterface(pipe, vsIface);
+          hilog.info(DOMAIN, TAG, 'setInterface VS alt=0 ret=%{public}d', setAltRet);
+        } catch (setAltErr) {
+          hilog.warn(DOMAIN, TAG, 'setInterface failed: %{public}s', JSON.stringify(setAltErr));
+        }
+      }
+
       const started = nativeMonitor.startSession(usbFd, dev.busNum, dev.devAddress, descCopy.buffer, true);
       if (!started) {
         usbManager.closePipe(pipe);
@@ -265,19 +289,34 @@ export class UsbDeviceHelper {
                bulkEp.address, bulkEp.maxPacketSize);
     this.bulkPumping = true;
     const session = ++this.bulkSessionId;
-    // 1080p60 MJPEG only needs ~3 MB/s, well within what a single in-flight
-    // 16 KiB bulk request sustains (~9 MB/s measured). Keep exactly one
-    // request in flight: concurrent submissions can deliver completions out of
-    // order, which scrambles MJPEG byte order and shows up as flickering.
-    // Only raise this for uncompressed YUY2 (55 MB/s), where ordering must be
-    // restored explicitly.
-    // 1080p60 MJPEG 仅需约 3 MB/s，单个在途 16 KiB 请求实测可达约 9 MB/s，
-    // 完全够用。这里严格保持 1 个在途请求：并发提交可能导致完成回调乱序，
-    // 打乱 MJPEG 字节顺序并表现为画面闪烁。只有未压缩 YUY2（55 MB/s）才需要
-    // 提高并发，且必须显式恢复顺序。
-    const maxInFlight = 1;
+    // Keep a few requests in flight to absorb ArkTS main-thread scheduling
+    // jitter. Completions may arrive out of order, so bytes are reassembled by
+    // submission sequence before being handed to the native slicer; otherwise
+    // the MJPEG byte stream would be scrambled.
+    // 保持多路在途请求以吸收 ArkTS 主线程调度抖动；完成回调可能乱序，因此按
+    // 提交序号重排后再交给原生切帧器，避免 MJPEG 字节流被打乱。
+    const maxInFlight = 4;
     let inFlight = 0;
     let attempts = 0;
+    let nextSeq = 0;
+    let consecutiveFails = 0;
+    let deliverSeq = 0;
+    const pending: Map<number, ArrayBuffer> = new Map<number, ArrayBuffer>();
+    const flushPending = (): void => {
+      while (pending.has(deliverSeq)) {
+        const buf: ArrayBuffer | undefined = pending.get(deliverSeq);
+        pending.delete(deliverSeq);
+        deliverSeq++;
+        if (buf !== undefined && buf.byteLength > 0) {
+          nativeMonitor.pushVideoBytes(buf);
+        }
+      }
+    };
+    const resyncStream = (): void => {
+      pending.clear();
+      deliverSeq = nextSeq;
+      nativeMonitor.pushStreamReset();
+    };
     const pump = (): void => {
       if (!this.bulkPumping || this.bulkSessionId !== session || this.activePipe !== pipe) {
         hilog.info(DOMAIN, TAG,
@@ -287,13 +326,14 @@ export class UsbDeviceHelper {
       }
       while (inFlight < maxInFlight) {
         inFlight++;
+        const seq = nextSeq++;
         const chunk = new Uint8Array(16384);
         const params: usbManager.UsbDataTransferParams = {
           devPipe: pipe,
           flags: usbManager.UsbTransferFlags.USB_TRANSFER_SHORT_NOT_OK,
           endpoint: bulkEp.address,
           type: usbManager.UsbEndpointTransferType.TRANSFER_TYPE_BULK,
-          timeout: 100,
+          timeout: 500,
           length: chunk.length,
           userData: new Uint8Array(0),
           buffer: chunk,
@@ -305,6 +345,43 @@ export class UsbDeviceHelper {
                 hilog.warn(DOMAIN, TAG, 'usbSubmitTransfer error: %{public}s', err.message);
               }
               attempts++;
+              // A failed transfer leaves a byte-stream gap; drop the partial
+              // frame so slicing resyncs at the next SOI.
+              // 传输失败会留下字节缺口；丢弃半帧，让切帧在下一个 SOI 重新同步。
+              consecutiveFails++;
+              resyncStream();
+              if (consecutiveFails >= 12) {
+                const nowMs = Date.now();
+                if (nowMs - this.lastAutoReconnectMs > 10000) {
+                  this.lastAutoReconnectMs = nowMs;
+                  hilog.warn(DOMAIN, TAG, 'auto reconnect after repeated transfer failures');
+                  this.disconnect();
+                  setTimeout(() => { void this.connectFirstUvcDevice(); }, 800);
+                  return;
+                }
+                consecutiveFails = 0;
+              }
+              setTimeout(pump, 5);
+              return;
+            }
+            if (data.status !== 0) {
+              if (attempts < 5) {
+                hilog.warn(DOMAIN, TAG, 'xfer non-zero status=%{public}d', data.status);
+              }
+              attempts++;
+              consecutiveFails++;
+              resyncStream();
+              if (consecutiveFails >= 12) {
+                const nowMs = Date.now();
+                if (nowMs - this.lastAutoReconnectMs > 10000) {
+                  this.lastAutoReconnectMs = nowMs;
+                  hilog.warn(DOMAIN, TAG, 'auto reconnect after repeated transfer failures');
+                  this.disconnect();
+                  setTimeout(() => { void this.connectFirstUvcDevice(); }, 800);
+                  return;
+                }
+                consecutiveFails = 0;
+              }
               setTimeout(pump, 5);
               return;
             }
@@ -319,9 +396,13 @@ export class UsbDeviceHelper {
             }
             if (data.actualLength > 0) {
               this.lastBulkBytes += data.actualLength;
-              nativeMonitor.pushVideoBytes(chunk.buffer.slice(0, data.actualLength));
+              pending.set(seq, chunk.buffer.slice(0, data.actualLength));
+            } else {
+              pending.set(seq, new ArrayBuffer(0));
             }
             attempts++;
+            consecutiveFails = 0;
+            flushPending();
             pump();
           },
         };

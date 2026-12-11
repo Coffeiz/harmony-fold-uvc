@@ -342,6 +342,13 @@ napi_value NapiPrepareSession(napi_env env, napi_callback_info info) {
   return obj;
 }
 
+napi_value NapiPushStreamReset(napi_env env, napi_callback_info /*info*/) {
+  g_engine.usbLoop.ResetPushStream();
+  napi_value undef;
+  napi_get_undefined(env, &undef);
+  return undef;
+}
+
 napi_value NapiPushVideoBytes(napi_env env, napi_callback_info info) {
   size_t argc = 1;
   napi_value args[1]{};
@@ -538,6 +545,8 @@ static napi_value Init(napi_env env, napi_value exports) {
       {"prepareSession", nullptr, NapiPrepareSession, nullptr, nullptr, nullptr, napi_default,
        nullptr},
       {"pushVideoBytes", nullptr, NapiPushVideoBytes, nullptr, nullptr, nullptr, napi_default,
+       nullptr},
+      {"pushStreamReset", nullptr, NapiPushStreamReset, nullptr, nullptr, nullptr, napi_default,
        nullptr},
       {"setAspectMode", nullptr, NapiSetAspectMode, nullptr, nullptr, nullptr, napi_default, nullptr},
       {"setPseudoHdr", nullptr, NapiSetPseudoHdr, nullptr, nullptr, nullptr, napi_default, nullptr},

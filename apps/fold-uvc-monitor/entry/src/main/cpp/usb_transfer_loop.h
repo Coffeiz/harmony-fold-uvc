@@ -56,6 +56,11 @@ class UsbTransferLoop {
   // 批量 URB（EPROTO）时，应用改由 usbManager.bulkTransfer 收流。
   bool PushVideoBytes(const uint8_t* data, size_t size);
 
+  // Drops partial frame state after a bulk transfer error so the byte stream
+  // resynchronises at the next SOI instead of merging two JPEGs.
+  // 批量传输出错后丢弃半帧状态，让字节流在下一个 SOI 重新同步，避免拼接两帧。
+  void ResetPushStream();
+
  private:
   void TransferLoop(int usb_fd, uvc::UsbConfigurationDescription parsed,
                     uvc::VideoSelection video_sel, uvc::AudioSelection audio_sel);
@@ -77,7 +82,6 @@ class UsbTransferLoop {
   std::vector<uint8_t> push_probe_buf_;
   std::vector<uint8_t> push_mjpeg_acc_;
   bool push_raw_yuy2_ = false;    // Push stream is identity-sliced raw YUY2. / push 流按定长切分的裸 YUY2。
-  bool push_raw_headers_ = false; // Raw fallback still carries UVC payload headers. / 裸回退流仍带 UVC 载荷头。
   std::thread thread_;
 
   FrameSlotPool* pool_ = nullptr;

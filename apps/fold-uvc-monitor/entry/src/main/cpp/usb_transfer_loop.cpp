@@ -102,20 +102,6 @@ struct FrameEmitContext {
   uvc::VideoSelection videoSel;
 };
 
-// Returns the UVC payload header length at the start of a bulk transfer, or 0
-// when the first byte does not look like a valid bHeaderLength.
-// 返回一次批量传输起始的 UVC 载荷头长度；首字节不是合法 bHeaderLength 时返回 0。
-size_t UvcPayloadOffset(const uint8_t* data, size_t size) {
-  if (data == nullptr || size < 2) {
-    return 0;
-  }
-  const uint8_t header_len = data[0];
-  if (header_len >= 2 && header_len <= 32 && header_len < size) {
-    return header_len;
-  }
-  return 0;
-}
-
 void OnCompleteVideoFrame(void* raw_ctx, const uint8_t* frame, size_t size,
                           uint32_t /*pts_100ns*/, bool /*has_pts*/) {
   auto* ctx = static_cast<FrameEmitContext*>(raw_ctx);
@@ -333,7 +319,6 @@ bool UsbTransferLoop::PushVideoBytes(const uint8_t* data, size_t size) {
           static_cast<size_t>(push_video_sel_.width) * push_video_sel_.height * 2u;
       push_format_decided_ = true;
       push_raw_yuy2_ = true;
-      push_raw_headers_ = false;
       if (frame_bytes > 0) {
         push_raw_frame_.assign(frame_bytes, 0);
         push_raw_off_ = 0;
@@ -355,12 +340,11 @@ bool UsbTransferLoop::PushVideoBytes(const uint8_t* data, size_t size) {
       // 仍在输出裸 YUY2，此时绕过 UVC 拼帧器按定长切帧。
       //
       // Buffer up to 64 KiB and look for a JPEG SOI so a chunk boundary landing
-      // in the middle of a frame cannot misclassify the stream. Headers are
-      // stripped from every chunk first so the SOI search never sees them.
+      // in the middle of a frame cannot misclassify the stream. Bytes before a
+      // SOI (UVC headers included) are discarded by the slicer.
       // 缓冲最多 64 KiB 并查找 JPEG SOI，避免首块恰好落在帧中间导致格式误判；
-      // 先剥离每块的载荷头，避免干扰 SOI 搜索。
-      const size_t header_off = UvcPayloadOffset(data, size);
-      push_probe_buf_.insert(push_probe_buf_.end(), data + header_off, data + size);
+      // SOI 之前的字节（含 UVC 载荷头）由切帧器丢弃。
+      push_probe_buf_.insert(push_probe_buf_.end(), data, data + size);
       bool has_soi = false;
       for (size_t i = 0; i + 1 < push_probe_buf_.size(); ++i) {
         if (push_probe_buf_[i] == 0xFF && push_probe_buf_[i + 1] == 0xD8) {
@@ -388,7 +372,6 @@ bool UsbTransferLoop::PushVideoBytes(const uint8_t* data, size_t size) {
           push_raw_frame_.assign(frame_bytes, 0);
           push_raw_off_ = 0;
           push_raw_yuy2_ = true;
-          push_raw_headers_ = true;
           if (stats_ != nullptr) {
             stats_->isYuy2.store(true, std::memory_order_relaxed);
           }
@@ -397,13 +380,8 @@ bool UsbTransferLoop::PushVideoBytes(const uint8_t* data, size_t size) {
     }
   }
   if (push_raw_yuy2_) {
-    // The probe buffer is already header-free; direct chunks still carry one
-    // only in the MJPEG-misdetected fallback (headerless YUY2 does not).
-    // 探测缓冲已剥离载荷头；仅 MJPEG 误判回退时后续块仍需剥离，裸 YUY2 不需要。
-    const size_t header_off =
-        push_probe_buf_.empty() && push_raw_headers_ ? UvcPayloadOffset(data, size) : 0;
-    const uint8_t* src = push_probe_buf_.empty() ? data + header_off : push_probe_buf_.data();
-    size_t remaining = push_probe_buf_.empty() ? size - header_off : push_probe_buf_.size();
+    const uint8_t* src = push_probe_buf_.empty() ? data : push_probe_buf_.data();
+    size_t remaining = push_probe_buf_.empty() ? size : push_probe_buf_.size();
     push_probe_buf_.clear();
     while (remaining > 0 && !push_raw_frame_.empty()) {
       const size_t space = push_raw_frame_.size() - push_raw_off_;
@@ -422,26 +400,44 @@ bool UsbTransferLoop::PushVideoBytes(const uint8_t* data, size_t size) {
   }
   FrameEmitContext ctx{pool_, renderer_, stats_, push_video_sel_};
   if (!push_probe_buf_.empty()) {
-    // Re-feed the probe buffer through the stream slicer below.
-    // 将探测缓冲交给下方流切帧逻辑处理。
+    // The probe buffer already contains the current chunk; feed it once and
+    // return so the same bytes are not appended twice.
+    // 探测缓冲已包含当前块；只喂一次并返回，避免重复追加同一批字节。
     AppendMjpegSliced(push_probe_buf_.data(), push_probe_buf_.size(), &ctx);
     push_probe_buf_.clear();
+    return true;
   }
   AppendMjpegSliced(data, size, &ctx);
   return true;
 }
 
+void UsbTransferLoop::ResetPushStream() {
+  std::lock_guard<std::mutex> guard(feed_mutex_);
+  push_mjpeg_acc_.clear();
+  push_probe_buf_.clear();
+  push_raw_off_ = 0;
+  static int64_t last_reset_log_ns = 0;
+  const int64_t now_ns = NowSteadyNs();
+  if (now_ns - last_reset_log_ns > 1000000000LL) {
+    last_reset_log_ns = now_ns;
+    OH_LOG_Print(LOG_APP, LOG_WARN, kLogDomain, kLogTag,
+                 "push stream reset after transfer error");
+  }
+}
+
 void UsbTransferLoop::AppendMjpegSliced(const uint8_t* data, size_t size, void* ctx_raw) {
   auto* ctx = static_cast<FrameEmitContext*>(ctx_raw);
-  // Each bulk transfer starts with a UVC payload header (bHeaderLength);
-  // strip it, then slice complete JPEGs by SOI (FF D8) / EOI (FF D9).
-  // 每个批量传输以 UVC 载荷头（bHeaderLength）开头，先剥离，再按
-  // SOI（FF D8）/ EOI（FF D9）切出完整 JPEG 帧。
-  size_t offset = 0;
-  if (size >= 2 && data[0] >= 2 && data[0] <= 32 && data[0] < size) {
-    offset = data[0];
-  }
-  push_mjpeg_acc_.insert(push_mjpeg_acc_.end(), data + offset, data + size);
+  // This card emits UVC payload headers only at payload boundaries, which do
+  // not align with 16 KiB host reads. Heuristically stripping bytes from every
+  // chunk truncated mid-frame payload bytes (any leading 0x02..0x20 byte looked
+  // like a header) and corrupted ~90% of frames under real content. Append
+  // bytes verbatim instead: the SOI scan below already discards headers and
+  // inter-frame garbage, and EOI terminates the frame.
+  // 该采集卡仅在载荷边界插入 UVC 头，而载荷边界与 16 KiB 主机读取并不对齐。
+  // 逐块按首字节猜测头长会截断帧中数据（任何 0x02..0x20 都会被误判为头），
+  // 真实画面下约 90% 的帧会被破坏。这里原样追加：SOI 扫描会丢弃帧间垃圾与
+  // 载荷头，EOI 负责结束帧。
+  push_mjpeg_acc_.insert(push_mjpeg_acc_.end(), data, data + size);
 
   for (;;) {
     size_t soi = std::string::npos;
@@ -452,7 +448,7 @@ void UsbTransferLoop::AppendMjpegSliced(const uint8_t* data, size_t size, void* 
       }
     }
     if (soi == std::string::npos) {
-      if (push_mjpeg_acc_.size() > 4u * 1024u * 1024u) {
+      if (push_mjpeg_acc_.size() > 2u * 1024u * 1024u) {
         push_mjpeg_acc_.clear();
       }
       return;
@@ -465,7 +461,13 @@ void UsbTransferLoop::AppendMjpegSliced(const uint8_t* data, size_t size, void* 
       }
     }
     if (eoi == std::string::npos) {
-      if (push_mjpeg_acc_.size() > 8u * 1024u * 1024u) {
+      // A 1080p60 MJPEG frame is typically well under 1 MiB; anything beyond
+      // 2 MiB means we lost bytes and are scanning across frames. Drop it
+      // instead of feeding a huge corrupt JPEG to the decoder (which freezes
+      // the render thread for hundreds of milliseconds).
+      // 1080p60 MJPEG 单帧通常远小于 1 MiB；超过 2 MiB 说明丢字节并跨帧扫描，
+      // 直接丢弃，避免把超大损坏 JPEG 交给解码器导致渲染线程卡死数百毫秒。
+      if (push_mjpeg_acc_.size() > 2u * 1024u * 1024u) {
         push_mjpeg_acc_.clear();
       }
       return;

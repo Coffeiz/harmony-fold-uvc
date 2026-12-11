@@ -54,10 +54,10 @@ inline uvc::VideoStreamPreference PreferredVideoMode() {
 // 面向 USB 3.x 链路的 YUY2 偏好（未压缩、零解码开销），默认不启用。
 inline uvc::VideoStreamPreference PreferredYuy2Mode() {
   uvc::VideoStreamPreference pref = PreferredVideoMode();
-  pref.preferredWidth = 1280;
-  pref.preferredHeight = 720;
-  pref.preferredFps = 30.0;
-  pref.minAcceptableFps = 25.0;
+  pref.preferredWidth = 1920;
+  pref.preferredHeight = 1080;
+  pref.preferredFps = 60.0;
+  pref.minAcceptableFps = 50.0;
   pref.preferUncompressedYuy2 = true;
   return pref;
 }

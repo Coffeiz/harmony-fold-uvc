@@ -19,6 +19,7 @@ export const startTestPattern: (width: number, height: number) => boolean;
 export const stopTestPattern: () => void;
 export const prepareSession: (rawConfigDescriptor: ArrayBuffer) => PreparedSession;
 export const pushVideoBytes: (payload: ArrayBuffer) => boolean;
+export const pushStreamReset: () => void;
 export const setAspectMode: (mode: number) => void;
 export const setPseudoHdr: (strength: number) => void;
 export const setCrtScanline: (intensity: number) => void;
