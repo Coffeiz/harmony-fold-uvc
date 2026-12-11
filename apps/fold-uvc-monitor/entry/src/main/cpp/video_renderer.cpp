@@ -10,6 +10,8 @@
 #include <EGL/egl.h>
 #include <GLES3/gl3.h>
 #include <hilog/log.h>
+#include <multimedia/image_framework/image/image_source_native.h>
+#include <multimedia/image_framework/image/pixelmap_native.h>
 #include <native_window/external_window.h>
 
 #include <gl_shaders/shader_sources.h>
@@ -352,6 +354,74 @@ void VideoRenderer::DestroyFbo() {
   fbo_height_ = 0;
 }
 
+bool VideoRenderer::DecodeMjpegToTexture(const uint8_t* jpeg, size_t size, uint32_t width,
+                                        uint32_t height) {
+  if (jpeg == nullptr || size == 0) {
+    return false;
+  }
+  OH_ImageSourceNative* source = nullptr;
+  if (OH_ImageSourceNative_CreateFromData(const_cast<uint8_t*>(jpeg), size, &source) !=
+          IMAGE_SUCCESS ||
+      source == nullptr) {
+    return false;
+  }
+  OH_DecodingOptions* options = nullptr;
+  OH_DecodingOptions_Create(&options);
+  if (options == nullptr) {
+    OH_ImageSourceNative_Release(source);
+    return false;
+  }
+  OH_DecodingOptions_SetPixelFormat(options, PIXEL_FORMAT_RGBA_8888);
+  OH_PixelmapNative* pixelmap = nullptr;
+  const Image_ErrorCode decode_rc =
+      OH_ImageSourceNative_CreatePixelmap(source, options, &pixelmap);
+  OH_DecodingOptions_Release(options);
+  OH_ImageSourceNative_Release(source);
+  if (decode_rc != IMAGE_SUCCESS || pixelmap == nullptr) {
+    return false;
+  }
+
+  OH_Pixelmap_ImageInfo* info = nullptr;
+  OH_PixelmapImageInfo_Create(&info);
+  bool ok = false;
+  if (info != nullptr && OH_PixelmapNative_GetImageInfo(pixelmap, info) == IMAGE_SUCCESS) {
+    uint32_t pm_w = 0;
+    uint32_t pm_h = 0;
+    uint32_t row_stride = 0;
+    OH_PixelmapImageInfo_GetWidth(info, &pm_w);
+    OH_PixelmapImageInfo_GetHeight(info, &pm_h);
+    OH_PixelmapImageInfo_GetRowStride(info, &row_stride);
+    void* pixels = nullptr;
+    if (pm_w > 0 && pm_h > 0 && row_stride > 0 &&
+        OH_PixelmapNative_AccessPixels(pixelmap, &pixels) == IMAGE_SUCCESS &&
+        pixels != nullptr) {
+      glActiveTexture(GL_TEXTURE0);
+      glBindTexture(GL_TEXTURE_2D, tex_input_);
+      glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+      glPixelStorei(GL_UNPACK_ROW_LENGTH, static_cast<GLint>(row_stride / 4u));
+      if (tex_width_ != pm_w || tex_height_ != pm_h) {
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, static_cast<GLsizei>(pm_w),
+                     static_cast<GLsizei>(pm_h), 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+        tex_width_ = pm_w;
+        tex_height_ = pm_h;
+      } else {
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, static_cast<GLsizei>(pm_w),
+                        static_cast<GLsizei>(pm_h), GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+      }
+      glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+      OH_PixelmapNative_UnaccessPixels(pixelmap);
+      ok = true;
+    }
+  }
+  if (info != nullptr) {
+    OH_PixelmapImageInfo_Release(info);
+  }
+  OH_PixelmapNative_Release(pixelmap);
+  (void)width;
+  (void)height;
+  return ok;
+}
+
 void VideoRenderer::RenderFrame(const FrameHandle& handle, const uint8_t* data) {
   if (handle.width == 0 || handle.height == 0 || data == nullptr) {
     return;
@@ -466,17 +536,83 @@ void VideoRenderer::RenderFrame(const FrameHandle& handle, const uint8_t* data) 
       }
     }
   } else {
-    // MJPEG frame path: on HarmonyOS real-device integration, decode JPEG bytes
-    // via OH_ImageSourceNative / libjpeg-turbo or OH_AVCodec into RGBA/YUV and
-    // upload to `tex_input_`. For now, preserve unused-symbol warning cleanliness
-    // and avoid allocating/blocking on unverified decoder APIs.
-    // MJPEG 路径：真机集成时接入 OH_ImageSourceNative / libjpeg-turbo 或
-    // OH_AVCodec 解码至 RGBA/YUV 并上传 `tex_input_`；此处保持无阻塞空画布。
-    (void)kCopyRgbaFrag;
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    glViewport(0, 0, static_cast<GLsizei>(view_w), static_cast<GLsizei>(view_h));
-    glClearColor(0.02f, 0.02f, 0.04f, 1.0f);
-    glClear(GL_COLOR_BUFFER_BIT);
+    // MJPEG: decode via OH_ImageSourceNative into RGBA8888, upload the texture
+    // and blit it through the post-processing chain with CRT intensity 0
+    // (identity) when no effect is enabled.
+    // MJPEG：经 OH_ImageSourceNative 解码为 RGBA8888，上传纹理后按后处理链
+    // blit（无特效时 CRT 强度 0 即恒等变换）。
+    if (!DecodeMjpegToTexture(data, static_cast<size_t>(handle.size), handle.width,
+                              handle.height)) {
+      glBindFramebuffer(GL_FRAMEBUFFER, 0);
+      glViewport(0, 0, static_cast<GLsizei>(view_w), static_cast<GLsizei>(view_h));
+      glClearColor(0.02f, 0.02f, 0.04f, 1.0f);
+      glClear(GL_COLOR_BUFFER_BIT);
+    } else {
+      const bool need_offscreen = use_hdr || use_crt;
+      if (need_offscreen) {
+        EnsureFbo(handle.width, handle.height);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo_[0]);
+        glViewport(0, 0, static_cast<GLsizei>(handle.width),
+                   static_cast<GLsizei>(handle.height));
+        glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+      } else {
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glViewport(0, 0, static_cast<GLsizei>(view_w), static_cast<GLsizei>(view_h));
+        glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+      }
+      glUseProgram(prog_crt_);
+      glBindTexture(GL_TEXTURE_2D, tex_input_);
+      glUniform2f(glGetUniformLocation(prog_crt_, "uScale"),
+                  need_offscreen ? 1.0f : sx, need_offscreen ? -1.0f : sy);
+      glUniform1i(glGetUniformLocation(prog_crt_, "uSceneTex"), 0);
+      glUniform2f(glGetUniformLocation(prog_crt_, "uResolution"),
+                  static_cast<float>(need_offscreen ? handle.width : view_w),
+                  static_cast<float>(need_offscreen ? handle.height : view_h));
+      glUniform1f(glGetUniformLocation(prog_crt_, "uIntensity"), need_offscreen ? 0.0f : crt_intensity);
+      glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+      GLuint current_tex = tex_input_;
+      if (need_offscreen) {
+        if (use_hdr) {
+          const bool last_pass = !use_crt;
+          glBindFramebuffer(GL_FRAMEBUFFER, last_pass ? 0 : fbo_[1]);
+          glViewport(0, 0,
+                     static_cast<GLsizei>(last_pass ? view_w : handle.width),
+                     static_cast<GLsizei>(last_pass ? view_h : handle.height));
+          if (last_pass) {
+            glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+          }
+          glUseProgram(prog_hdr_);
+          glBindTexture(GL_TEXTURE_2D, fbo_tex_[0]);
+          glUniform2f(glGetUniformLocation(prog_hdr_, "uScale"),
+                      last_pass ? sx : 1.0f, last_pass ? sy : -1.0f);
+          glUniform1i(glGetUniformLocation(prog_hdr_, "uSceneTex"), 0);
+          glUniform2f(glGetUniformLocation(prog_hdr_, "uTexelSize"),
+                      1.0f / static_cast<float>(handle.width),
+                      1.0f / static_cast<float>(handle.height));
+          glUniform1f(glGetUniformLocation(prog_hdr_, "uStrength"), hdr_strength);
+          glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+          current_tex = fbo_tex_[1];
+        }
+        if (use_crt) {
+          glBindFramebuffer(GL_FRAMEBUFFER, 0);
+          glViewport(0, 0, static_cast<GLsizei>(view_w), static_cast<GLsizei>(view_h));
+          glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+          glClear(GL_COLOR_BUFFER_BIT);
+          glUseProgram(prog_crt_);
+          glBindTexture(GL_TEXTURE_2D, current_tex);
+          glUniform2f(glGetUniformLocation(prog_crt_, "uScale"), sx, sy);
+          glUniform1i(glGetUniformLocation(prog_crt_, "uSceneTex"), 0);
+          glUniform2f(glGetUniformLocation(prog_crt_, "uResolution"),
+                      static_cast<float>(view_w), static_cast<float>(view_h));
+          glUniform1f(glGetUniformLocation(prog_crt_, "uIntensity"), crt_intensity);
+          glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        }
+      }
+    }
   }
 
   glBindVertexArray(0);

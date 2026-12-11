@@ -55,6 +55,12 @@ class VideoRenderer {
   void DestroyFbo();
   void RenderFrame(const FrameHandle& handle, const uint8_t* data);
 
+  // Decodes a JPEG frame into the input texture (RGBA8). Runs on the render
+  // thread only.
+  // 将 JPEG 帧解码进输入纹理（RGBA8），仅在渲染线程调用。
+  bool DecodeMjpegToTexture(const uint8_t* jpeg, size_t size, uint32_t width,
+                            uint32_t height);
+
   OHNativeWindow* window_ = nullptr;
   FrameSlotPool* pool_ = nullptr;
   PipelineControls* controls_ = nullptr;

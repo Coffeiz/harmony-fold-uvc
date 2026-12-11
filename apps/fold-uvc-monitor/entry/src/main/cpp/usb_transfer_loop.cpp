@@ -299,9 +299,131 @@ bool UsbTransferLoop::PushVideoBytes(const uint8_t* data, size_t size) {
   if (push_assembler_ == nullptr) {
     return false;
   }
-  FrameEmitContext ctx{push_assembler_ ? pool_ : nullptr, renderer_, stats_, push_video_sel_};
-  push_assembler_->Feed(data, size, &ctx, OnCompleteVideoFrame);
+  // Probe the stream once: UVC payload data starts with a JPEG SOI when the
+  // device honours the committed MJPEG mode; otherwise the device keeps
+  // streaming raw uncompressed YUY2 (no payload headers) and we bypass the
+  // UVC assembler and slice fixed-size frames instead.
+  // 只探测一次流内容：若设备遵循 MJPEG 提交则数据以 JPEG SOI 开头；否则设备
+  // 仍在输出无包头的裸 YUY2，此时绕过 UVC 拼帧器按定长切帧。
+  if (!push_format_decided_) {
+    // Buffer up to 64 KiB and look for a JPEG SOI so a chunk boundary landing
+    // in the middle of a frame cannot misclassify the stream.
+    // 缓冲最多 64 KiB 并查找 JPEG SOI，避免首块恰好落在帧中间导致格式误判。
+    push_probe_buf_.insert(push_probe_buf_.end(), data, data + size);
+    bool has_soi = false;
+    for (size_t i = 0; i + 1 < push_probe_buf_.size(); ++i) {
+      if (push_probe_buf_[i] == 0xFF && push_probe_buf_[i + 1] == 0xD8) {
+        has_soi = true;
+        break;
+      }
+    }
+    if (!has_soi && push_probe_buf_.size() < 65536) {
+      return true;
+    }
+    push_format_decided_ = true;
+    const bool is_jpeg = has_soi;
+    OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
+                 "push probe: %{public}d bytes, soi=%{public}d",
+                 static_cast<int>(push_probe_buf_.size()), has_soi ? 1 : 0);
+    if (!is_jpeg) {
+      const size_t frame_bytes =
+          static_cast<size_t>(push_video_sel_.width) * push_video_sel_.height * 2u;
+      OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
+                   "push stream is raw YUY2 (%{public}ux%{public}u, %{public}d bytes/frame)",
+                   static_cast<unsigned>(push_video_sel_.width),
+                   static_cast<unsigned>(push_video_sel_.height),
+                   static_cast<int>(frame_bytes));
+      if (frame_bytes > 0) {
+        push_raw_frame_.assign(frame_bytes, 0);
+        push_raw_off_ = 0;
+        push_raw_yuy2_ = true;
+        if (stats_ != nullptr) {
+          stats_->isYuy2.store(true, std::memory_order_relaxed);
+        }
+      }
+    }
+  }
+  if (push_raw_yuy2_) {
+    const uint8_t* src = push_probe_buf_.empty() ? data : push_probe_buf_.data();
+    size_t remaining = push_probe_buf_.empty() ? size : push_probe_buf_.size();
+    push_probe_buf_.clear();
+    while (remaining > 0 && !push_raw_frame_.empty()) {
+      const size_t space = push_raw_frame_.size() - push_raw_off_;
+      const size_t take = remaining < space ? remaining : space;
+      std::memcpy(push_raw_frame_.data() + push_raw_off_, src, take);
+      push_raw_off_ += take;
+      src += take;
+      remaining -= take;
+      if (push_raw_off_ == push_raw_frame_.size()) {
+        FrameEmitContext ctx{pool_, renderer_, stats_, push_video_sel_};
+        OnCompleteVideoFrame(&ctx, push_raw_frame_.data(), push_raw_frame_.size(), 0, false);
+        push_raw_off_ = 0;
+      }
+    }
+    return true;
+  }
+  FrameEmitContext ctx{pool_, renderer_, stats_, push_video_sel_};
+  if (!push_probe_buf_.empty()) {
+    // Re-feed the probe buffer through the stream slicer below.
+    // 将探测缓冲交给下方流切帧逻辑处理。
+    AppendMjpegSliced(push_probe_buf_.data(), push_probe_buf_.size(), &ctx);
+    push_probe_buf_.clear();
+  }
+  AppendMjpegSliced(data, size, &ctx);
   return true;
+}
+
+void UsbTransferLoop::AppendMjpegSliced(const uint8_t* data, size_t size, void* ctx_raw) {
+  auto* ctx = static_cast<FrameEmitContext*>(ctx_raw);
+  // Each bulk transfer starts with a UVC payload header (bHeaderLength);
+  // strip it, then slice complete JPEGs by SOI (FF D8) / EOI (FF D9).
+  // 每个批量传输以 UVC 载荷头（bHeaderLength）开头，先剥离，再按
+  // SOI（FF D8）/ EOI（FF D9）切出完整 JPEG 帧。
+  size_t offset = 0;
+  if (size >= 2 && data[0] >= 2 && data[0] <= 32 && data[0] < size) {
+    offset = data[0];
+  }
+  push_mjpeg_acc_.insert(push_mjpeg_acc_.end(), data + offset, data + size);
+
+  for (;;) {
+    size_t soi = std::string::npos;
+    for (size_t i = 0; i + 1 < push_mjpeg_acc_.size(); ++i) {
+      if (push_mjpeg_acc_[i] == 0xFF && push_mjpeg_acc_[i + 1] == 0xD8) {
+        soi = i;
+        break;
+      }
+    }
+    if (soi == std::string::npos) {
+      if (push_mjpeg_acc_.size() > 4u * 1024u * 1024u) {
+        push_mjpeg_acc_.clear();
+      }
+      return;
+    }
+    size_t eoi = std::string::npos;
+    for (size_t i = soi + 2; i + 1 < push_mjpeg_acc_.size(); ++i) {
+      if (push_mjpeg_acc_[i] == 0xFF && push_mjpeg_acc_[i + 1] == 0xD9) {
+        eoi = i + 2;
+        break;
+      }
+    }
+    if (eoi == std::string::npos) {
+      if (push_mjpeg_acc_.size() > 8u * 1024u * 1024u) {
+        push_mjpeg_acc_.clear();
+      }
+      return;
+    }
+    const size_t frame_len = eoi - soi;
+    static uint64_t sliced = 0;
+    if (++sliced % 30 == 1) {
+      OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
+                   "mjpeg sliced #%{public}llu len=%{public}d",
+                   static_cast<unsigned long long>(sliced), static_cast<int>(frame_len));
+    }
+    (void)ctx;
+    OnCompleteVideoFrame(ctx, push_mjpeg_acc_.data() + soi, frame_len, 0, false);
+    push_mjpeg_acc_.erase(push_mjpeg_acc_.begin(),
+                          push_mjpeg_acc_.begin() + static_cast<long>(eoi));
+  }
 }
 
 void UsbTransferLoop::TransferLoop(int usb_fd, uvc::UsbConfigurationDescription parsed,

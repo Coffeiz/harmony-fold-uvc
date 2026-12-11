@@ -59,6 +59,7 @@ class UsbTransferLoop {
  private:
   void TransferLoop(int usb_fd, uvc::UsbConfigurationDescription parsed,
                     uvc::VideoSelection video_sel, uvc::AudioSelection audio_sel);
+  void AppendMjpegSliced(const uint8_t* data, size_t size, void* ctx);
   void DdkVideoWorker(uint64_t interface_handle, uint8_t endpoint,
                       uvc::FrameAssembler* assembler, void* emit_ctx);
 
@@ -69,7 +70,13 @@ class UsbTransferLoop {
   std::atomic<bool> ddk_stop_{false};
   std::mutex feed_mutex_;
   std::unique_ptr<uvc::FrameAssembler> push_assembler_;
-  uvc::VideoSelection push_video_sel_; // Serializes assembler access across DDK workers. / DDK 工作线程间串行化拼帧器访问。
+  uvc::VideoSelection push_video_sel_;
+  std::vector<uint8_t> push_raw_frame_;
+  size_t push_raw_off_ = 0;
+  bool push_format_decided_ = false;
+  std::vector<uint8_t> push_probe_buf_;
+  std::vector<uint8_t> push_mjpeg_acc_;
+  bool push_raw_yuy2_ = false; // Serializes assembler access across DDK workers. / DDK 工作线程间串行化拼帧器访问。
   std::thread thread_;
 
   FrameSlotPool* pool_ = nullptr;

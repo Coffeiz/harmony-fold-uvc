@@ -182,37 +182,45 @@ export class UsbDeviceHelper {
       // usbfs fd 无法发起类控制请求）。
       const prepared = nativeMonitor.prepareSession(descCopy.buffer);
       if (prepared.ok) {
-        const baseParams: usbManager.USBControlParams = {
-          reqType: usbManager.USBControlRequestType.USB_REQUEST_TYPE_CLASS,
-          target: usbManager.USBRequestTargetType.USB_REQUEST_TARGET_INTERFACE,
-          request: 0x01, // SET_CUR
-          value: 0x0100, // VS_PROBE_CONTROL
-          index: prepared.interfaceNumber,
+        // Raw class-interface requests (bmRequestType 0x21/0xA1) via the
+        // modern usbControlTransfer API.
+        // 通过新一代 usbControlTransfer 发送原始类接口请求（0x21/0xA1）。
+        const setProbeParams: usbManager.USBDeviceRequestParams = {
+          bmRequestType: 0x21,
+          bRequest: 0x01, // SET_CUR
+          wValue: 0x0100, // VS_PROBE_CONTROL
+          wIndex: prepared.interfaceNumber,
+          wLength: 26,
           data: new Uint8Array(prepared.probeData),
         };
-        const setProbe = await usbManager.controlTransfer(pipe, baseParams, 1000);
+        const setProbe = await usbManager.usbControlTransfer(pipe, setProbeParams, 1000);
         const negotiated = new Uint8Array(26);
-        const getProbeParams: usbManager.USBControlParams = {
-          reqType: usbManager.USBControlRequestType.USB_REQUEST_TYPE_CLASS,
-          target: usbManager.USBRequestTargetType.USB_REQUEST_TARGET_INTERFACE,
-          request: 0x81, // GET_CUR
-          value: 0x0100,
-          index: prepared.interfaceNumber,
+        const getProbeParams: usbManager.USBDeviceRequestParams = {
+          bmRequestType: 0xA1,
+          bRequest: 0x81, // GET_CUR
+          wValue: 0x0100,
+          wIndex: prepared.interfaceNumber,
+          wLength: 26,
           data: negotiated,
         };
-        const getProbe = await usbManager.controlTransfer(pipe, getProbeParams, 1000);
-        const commitParams: usbManager.USBControlParams = {
-          reqType: usbManager.USBControlRequestType.USB_REQUEST_TYPE_CLASS,
-          target: usbManager.USBRequestTargetType.USB_REQUEST_TARGET_INTERFACE,
-          request: 0x01, // SET_CUR
-          value: 0x0200, // VS_COMMIT_CONTROL
-          index: prepared.interfaceNumber,
+        const getProbe = await usbManager.usbControlTransfer(pipe, getProbeParams, 1000);
+        const commitParams: usbManager.USBDeviceRequestParams = {
+          bmRequestType: 0x21,
+          bRequest: 0x01, // SET_CUR
+          wValue: 0x0200, // VS_COMMIT_CONTROL
+          wIndex: prepared.interfaceNumber,
+          wLength: 26,
           data: getProbe >= 26 ? negotiated : new Uint8Array(prepared.probeData),
         };
-        const setCommit = await usbManager.controlTransfer(pipe, commitParams, 1000);
+        const setCommit = await usbManager.usbControlTransfer(pipe, commitParams, 1000);
+        const le32 = (b: Uint8Array, o: number): number => {
+          return (b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24)) >>> 0;
+        };
         hilog.info(DOMAIN, TAG,
-                   'uvc probe/commit: set=%{public}d get=%{public}d commit=%{public}d',
-                   setProbe, getProbe, setCommit);
+                   'uvc probe/commit: set=%{public}d get=%{public}d commit=%{public}d ' +
+                   'fmt=%{public}d frame=%{public}d interval=%{public}d maxFrame=%{public}d payload=%{public}d',
+                   setProbe, getProbe, setCommit, negotiated[2], negotiated[3],
+                   le32(negotiated, 4), le32(negotiated, 18), le32(negotiated, 22));
       } else {
         hilog.warn(DOMAIN, TAG, 'prepareSession failed, skipping probe/commit');
       }
@@ -257,29 +265,65 @@ export class UsbDeviceHelper {
                bulkEp.address, bulkEp.maxPacketSize);
     this.bulkPumping = true;
     const session = ++this.bulkSessionId;
-    const chunk = new Uint8Array(16384);
-    const loop = async (): Promise<void> => {
-      let attempts = 0;
-      while (this.bulkPumping && this.bulkSessionId === session && this.activePipe === pipe) {
-        try {
-          const n = await usbManager.bulkTransfer(pipe, bulkEp, chunk, 200);
-          if (n > 0) {
-            this.lastBulkBytes += n;
-            nativeMonitor.pushVideoBytes(chunk.buffer.slice(0, n));
-          } else if (attempts < 3) {
-            hilog.info(DOMAIN, TAG, 'bulkTransfer returned %{public}d', n);
-          }
-        } catch (e) {
-          hilog.warn(DOMAIN, TAG, 'bulkTransfer error: %{public}s', JSON.stringify(e));
-          break;
-        }
-        attempts++;
+    let attempts = 0;
+    let inFlight = false;
+    const submitNext = (): void => {
+      if (!this.bulkPumping || this.bulkSessionId !== session || this.activePipe !== pipe) {
+        hilog.info(DOMAIN, TAG,
+                   'bulk pump stopped session=%{public}d attempts=%{public}d total=%{public}d',
+                   session, attempts, this.lastBulkBytes);
+        return;
       }
-      hilog.info(DOMAIN, TAG,
-                 'bulk pump stopped session=%{public}d attempts=%{public}d total=%{public}d',
-                 session, attempts, this.lastBulkBytes);
+      if (inFlight) {
+        return;
+      }
+      inFlight = true;
+      const chunk = new Uint8Array(16384);
+      const params: usbManager.UsbDataTransferParams = {
+        devPipe: pipe,
+        flags: usbManager.UsbTransferFlags.USB_TRANSFER_SHORT_NOT_OK,
+        endpoint: bulkEp.address,
+        type: usbManager.UsbEndpointTransferType.TRANSFER_TYPE_BULK,
+        timeout: 100,
+        length: chunk.length,
+        userData: new Uint8Array(0),
+        buffer: chunk,
+        isoPacketCount: 0,
+        callback: (err: Error, data: usbManager.SubmitTransferCallback) => {
+          inFlight = false;
+          if (err) {
+            if (attempts < 5) {
+              hilog.warn(DOMAIN, TAG, 'usbSubmitTransfer error: %{public}s', err.message);
+            }
+            attempts++;
+            setTimeout(submitNext, 5);
+            return;
+          }
+          if (attempts < 3) {
+            let hex = '';
+            const n = Math.min(32, data.actualLength);
+            for (let i = 0; i < n; i++) {
+              hex += chunk[i].toString(16).padStart(2, '0') + ' ';
+            }
+            hilog.info(DOMAIN, TAG, 'xfer status=%{public}d len=%{public}d head=%{public}s',
+                       data.status, data.actualLength, hex);
+          }
+          if (data.actualLength > 0) {
+            this.lastBulkBytes += data.actualLength;
+            nativeMonitor.pushVideoBytes(chunk.buffer.slice(0, data.actualLength));
+          }
+          attempts++;
+          submitNext();
+        },
+      };
+      try {
+        usbManager.usbSubmitTransfer(params);
+      } catch (e) {
+        hilog.warn(DOMAIN, TAG, 'usbSubmitTransfer throw: %{public}s', JSON.stringify(e));
+        this.bulkPumping = false;
+      }
     };
-    void loop();
+    submitNext();
   }
 
   private findVideoBulkInEndpoint(dev: usbManager.USBDevice): usbManager.USBEndpoint | null {

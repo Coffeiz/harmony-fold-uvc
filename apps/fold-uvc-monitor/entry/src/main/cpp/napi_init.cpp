@@ -276,7 +276,71 @@ napi_value NapiPrepareSession(napi_env env, napi_callback_info info) {
     napi_set_named_property(env, obj, "ok", f);
     return obj;
   }
-  const uvc::VideoSelection sel = uvc::StreamSelector::SelectVideoStream(parsed);
+  for (const auto& vs : parsed.videoStreaming) {
+    for (const auto& fmt : vs.formats) {
+      OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
+                   "fmt idx=%{public}d kind=%{public}d frames=%{public}d",
+                   static_cast<int>(fmt.formatIndex), static_cast<int>(fmt.kind),
+                   static_cast<int>(fmt.frames.size()));
+      if (false) for (const auto& fr : fmt.frames) {
+        OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
+                     "  frame idx=%{public}d %{public}ux%{public}u max=%{public}u",
+                     static_cast<int>(fr.frameIndex), static_cast<unsigned>(fr.width),
+                     static_cast<unsigned>(fr.height),
+                     static_cast<unsigned>(fr.maxVideoFrameBufferSize));
+      }
+    }
+  }
+  uvc::VideoSelection sel = uvc::StreamSelector::SelectVideoStream(parsed);
+  // Prefer MJPEG (typically 5-10x less bandwidth than raw YUY2 on USB 2.0).
+  // 优先 MJPEG（USB 2.0 下带宽通常比裸 YUY2 低 5-10 倍）。
+  if (sel.valid && sel.isYuy2) {
+    for (const auto& vs : parsed.videoStreaming) {
+      bool found = false;
+      for (const auto& fmt : vs.formats) {
+        if (fmt.kind != uvc::VideoFormatKind::kMjpeg) {
+          continue;
+        }
+        const uvc::VideoFrameDesc* best = nullptr;
+        for (const auto& fr : fmt.frames) {
+          if (best == nullptr || fr.width * fr.height > best->width * best->height) {
+            best = &fr;
+          }
+          if (fr.width == 1920 && fr.height == 1080) {
+            best = &fr;
+            break;
+          }
+        }
+        if (best == nullptr) {
+          continue;
+        }
+        sel.valid = true;
+        sel.interfaceNumber = vs.interfaceNumber;
+        sel.formatKind = uvc::VideoFormatKind::kMjpeg;
+        sel.isYuy2 = false;
+        sel.formatIndex = fmt.formatIndex;
+        sel.frameIndex = best->frameIndex;
+        sel.width = best->width;
+        sel.height = best->height;
+        sel.frameInterval100ns =
+            best->defaultInterval100ns != 0 ? best->defaultInterval100ns : 166666u;
+        sel.expectedFrameBytes = 0;
+        sel.maxVideoFrameSize = best->maxVideoFrameBufferSize;
+        for (const auto& alt : vs.altSettings) {
+          if (alt.hasEndpoint) {
+            sel.endpointAddress = alt.endpoint.address;
+            sel.isIsochronous = alt.endpoint.IsIsochronous();
+            break;
+          }
+        }
+        found = true;
+        break;
+      }
+      if (found) {
+        break;
+      }
+    }
+  }
   OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
                "prepareSession select valid=%{public}d iface=%{public}u", sel.valid ? 1 : 0,
                static_cast<unsigned>(sel.interfaceNumber));

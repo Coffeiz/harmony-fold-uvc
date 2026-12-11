@@ -34,8 +34,7 @@ ParseStatus Walk(const uint8_t* config_data, size_t config_length,
   // 接口编号 -> videoStreaming / audioStreaming 向量中的下标。
   std::map<uint8_t, size_t> vs_index;
   std::map<uint8_t, size_t> as_index;
-  uint8_t last_vs_interface = 0xFF;
-  uint8_t format_ordinal = 0; // Per-VS-interface format counter. / 每个 VS 接口内的格式计数。
+  uint8_t last_vs_interface = 0xFF; // Per-VS-interface format counter. / 每个 VS 接口内的格式计数。
 
   size_t i = config_data[0]; // Skip the configuration header. / 跳过配置描述符头。
   while (i + 2 <= limit) {
@@ -74,7 +73,6 @@ ParseStatus Walk(const uint8_t* config_data, size_t config_length,
             // Format ordinals restart for each new VS interface.
             // 每进入新的 VS 接口，格式序号重新计数。
             last_vs_interface = current_interface;
-            format_ordinal = 0;
           }
         } else if (current_class == kClassAudio && current_subclass == kSubclassAudioStreaming) {
           if (as_index.find(current_interface) == as_index.end()) {
@@ -173,7 +171,10 @@ ParseStatus Walk(const uint8_t* config_data, size_t config_length,
               }
               VideoFormatDesc fmt;
               fmt.kind = VideoFormatKind::kUncompressed;
-              fmt.formatIndex = ++format_ordinal;
+              // bFormatIndex is the descriptor field at offset 3, which is
+              // NOT necessarily the ordinal position inside the interface.
+              // bFormatIndex 是描述符偏移 3 的字段，不一定等于接口内的出现顺序。
+              fmt.formatIndex = d[3];
               std::copy(d + 9, d + 25, fmt.guid.begin());
               vs.formats.push_back(std::move(fmt));
               break;
@@ -184,7 +185,7 @@ ParseStatus Walk(const uint8_t* config_data, size_t config_length,
               }
               VideoFormatDesc fmt;
               fmt.kind = VideoFormatKind::kMjpeg;
-              fmt.formatIndex = ++format_ordinal;
+              fmt.formatIndex = d[3];
               vs.formats.push_back(std::move(fmt));
               break;
             }

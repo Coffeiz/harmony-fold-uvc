@@ -35,5 +35,7 @@ target_link_libraries(fold_uvc_monitor PUBLIC
   GLESv3
   ohaudio
   hilog_ndk.z
+  image_source
+  pixelmap
   usb_ndk.z
 )
