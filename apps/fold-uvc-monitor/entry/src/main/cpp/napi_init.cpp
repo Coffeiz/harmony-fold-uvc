@@ -90,24 +90,35 @@ OH_NativeXComponent_Callback g_xcomponent_cb = {
     OnDispatchTouchEventCB,
 };
 
-// startSession(usbFd: number, rawConfigDescriptor: ArrayBuffer): boolean
+// startSession(usbFd: number, busNum: number, devNum: number,
+//              rawConfigDescriptor: ArrayBuffer, pushMode: boolean): boolean
 napi_value NapiStartSession(napi_env env, napi_callback_info info) {
-  size_t argc = 2;
-  napi_value args[2]{};
+  size_t argc = 5;
+  napi_value args[5]{};
   napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
 
   napi_value ret;
-  if (argc < 2) {
+  if (argc < 5) {
     napi_get_boolean(env, false, &ret);
     return ret;
   }
 
   int32_t usb_fd = -1;
   napi_get_value_int32(env, args[0], &usb_fd);
+  // Device address for the USB DDK device id: (busNum << 32) | devNum.
+  // USB DDK 设备 ID 的地址组成：(busNum << 32) | devNum。
+  uint32_t bus_num = 0;
+  uint32_t dev_num = 0;
+  napi_get_value_uint32(env, args[1], &bus_num);
+  napi_get_value_uint32(env, args[2], &dev_num);
+  const uint64_t ddk_device_id = (static_cast<uint64_t>(bus_num) << 32) |
+                                 static_cast<uint64_t>(dev_num);
+  bool push_mode = false;
+  napi_get_value_bool(env, args[4], &push_mode);
 
   void* buf_data = nullptr;
   size_t buf_len = 0;
-  if (napi_get_arraybuffer_info(env, args[1], &buf_data, &buf_len) != napi_ok ||
+  if (napi_get_arraybuffer_info(env, args[3], &buf_data, &buf_len) != napi_ok ||
       buf_data == nullptr || buf_len < 9) {
     napi_get_boolean(env, false, &ret);
     return ret;
@@ -127,7 +138,7 @@ napi_value NapiStartSession(napi_env env, napi_callback_info info) {
   g_engine.stats.audioBytesOverflowed.store(0);
 
   const bool usb_ok = g_engine.usbLoop.Start(
-      usb_fd, raw_desc, &g_engine.pool, &g_engine.renderer, &g_engine.audio,
+      usb_fd, ddk_device_id, push_mode, raw_desc, &g_engine.pool, &g_engine.renderer, &g_engine.audio,
       &g_engine.controls, &g_engine.stats);
   if (usb_ok && g_engine.window != nullptr) {
     g_engine.renderer.OnSurfaceResized(g_engine.surfaceWidth, g_engine.surfaceHeight);
@@ -219,6 +230,26 @@ napi_value NapiSetVolume(napi_env env, napi_callback_info info) {
   return undef;
 }
 
+napi_value NapiPushVideoBytes(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value args[1]{};
+  napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+  napi_value ret;
+  if (argc < 1) {
+    napi_get_boolean(env, false, &ret);
+    return ret;
+  }
+  void* data = nullptr;
+  size_t len = 0;
+  bool ok = false;
+  if (napi_get_arraybuffer_info(env, args[0], &data, &len) == napi_ok && data != nullptr &&
+      len > 0) {
+    ok = g_engine.usbLoop.PushVideoBytes(static_cast<const uint8_t*>(data), len);
+  }
+  napi_get_boolean(env, ok, &ret);
+  return ret;
+}
+
 void SetInt64Prop(napi_env env, napi_value obj, const char* key, int64_t val) {
   napi_value v;
   napi_create_int64(env, val, &v);
@@ -251,6 +282,8 @@ static napi_value Init(napi_env env, napi_value exports) {
   napi_property_descriptor desc[] = {
       {"startSession", nullptr, NapiStartSession, nullptr, nullptr, nullptr, napi_default, nullptr},
       {"stopSession", nullptr, NapiStopSession, nullptr, nullptr, nullptr, napi_default, nullptr},
+      {"pushVideoBytes", nullptr, NapiPushVideoBytes, nullptr, nullptr, nullptr, napi_default,
+       nullptr},
       {"setAspectMode", nullptr, NapiSetAspectMode, nullptr, nullptr, nullptr, napi_default, nullptr},
       {"setPseudoHdr", nullptr, NapiSetPseudoHdr, nullptr, nullptr, nullptr, napi_default, nullptr},
       {"setCrtScanline", nullptr, NapiSetCrtScanline, nullptr, nullptr, nullptr, napi_default, nullptr},
@@ -277,15 +310,22 @@ static napi_value Init(napi_env env, napi_value exports) {
 }
 EXTERN_C_END
 
+// napi_module layout (napi/native_node_api.h):
+// nm_version, nm_flags, nm_filename, nm_register_func, nm_modname,
+// nm_priv, reserved[4]. Exactly one initializer per member — an extra
+// nullptr shifts the register function into the filename slot.
+// napi_module 结构布局（napi/native_node_api.h）：
+// nm_version、nm_flags、nm_filename、nm_register_func、nm_modname、
+// nm_priv、reserved[4]。每个成员恰好一个初始化值 —— 多写 nullptr
+// 会把注册函数挤进文件名字段。
 static napi_module g_module = {
-    1,
-    0,
-    nullptr,
-    nullptr,
-    Init,
-    "fold_uvc_monitor",
-    nullptr,
-    {0},
+    1,                  // nm_version
+    0,                  // nm_flags
+    nullptr,            // nm_filename
+    Init,               // nm_register_func
+    "fold_uvc_monitor", // nm_modname
+    nullptr,            // nm_priv
+    {0},                // reserved
 };
 
 extern "C" __attribute__((constructor)) void RegisterFoldUvcMonitorModule(void) {

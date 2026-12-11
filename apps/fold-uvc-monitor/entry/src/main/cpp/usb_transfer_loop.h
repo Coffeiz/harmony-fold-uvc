@@ -5,6 +5,8 @@
 #define FOLD_UVC_MONITOR_USB_TRANSFER_LOOP_H_
 
 #include <atomic>
+#include <memory>
+#include <mutex>
 #include <cstdint>
 #include <thread>
 #include <vector>
@@ -34,7 +36,8 @@ class UsbTransferLoop {
   // 解析 `raw_config_descriptor`，协商 UVC Probe/Commit 与 UAC 音频，并在
   // `usb_fd` 上启动异步 URB 循环。注意：调用方保留 `usb_fd` 所有权，需在 Stop()
   // 返回后再 closePipe。
-  bool Start(int usb_fd, const std::vector<uint8_t>& raw_config_descriptor,
+  bool Start(int usb_fd, uint64_t ddk_device_id, bool push_mode,
+             const std::vector<uint8_t>& raw_config_descriptor,
              FrameSlotPool* pool, VideoRenderer* renderer,
              AudioPassthrough* audio, PipelineControls* controls,
              PipelineStats* stats);
@@ -46,12 +49,27 @@ class UsbTransferLoop {
 
   bool IsRunning() const { return running_.load(std::memory_order_acquire); }
 
+  // Feeds raw UVC payload bytes (stripped of nothing) from the ArkTS bulk pump
+  // into the frame assembler. Used when the usbManager fd rejects bulk URBs
+  // (EPROTO) so the app streams via usbManager.bulkTransfer instead.
+  // 将 ArkTS 批量泵取的原始 UVC 载荷字节喂给拼帧器。当 usbManager 的 fd 拒绝
+  // 批量 URB（EPROTO）时，应用改由 usbManager.bulkTransfer 收流。
+  bool PushVideoBytes(const uint8_t* data, size_t size);
+
  private:
   void TransferLoop(int usb_fd, uvc::UsbConfigurationDescription parsed,
                     uvc::VideoSelection video_sel, uvc::AudioSelection audio_sel);
+  void DdkVideoWorker(uint64_t interface_handle, uint8_t endpoint,
+                      uvc::FrameAssembler* assembler, void* emit_ctx);
 
   std::atomic<bool> running_{false};
   int wake_event_fd_ = -1;
+  uint64_t ddk_device_id_ = 0;
+  bool push_mode_ = false;
+  std::atomic<bool> ddk_stop_{false};
+  std::mutex feed_mutex_;
+  std::unique_ptr<uvc::FrameAssembler> push_assembler_;
+  uvc::VideoSelection push_video_sel_; // Serializes assembler access across DDK workers. / DDK 工作线程间串行化拼帧器访问。
   std::thread thread_;
 
   FrameSlotPool* pool_ = nullptr;

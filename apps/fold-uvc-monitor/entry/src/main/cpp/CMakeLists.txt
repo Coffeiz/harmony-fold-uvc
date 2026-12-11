@@ -2,7 +2,9 @@ cmake_minimum_required(VERSION 3.16)
 project(fold_uvc_monitor)
 
 set(NATIVERENDER_ROOT_PATH ${CMAKE_CURRENT_SOURCE_DIR})
-set(MONOREPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../../../..")
+# apps/fold-uvc-monitor/entry/src/main/cpp -> repo root is six levels up.
+# apps/fold-uvc-monitor/entry/src/main/cpp → 仓库根目录为向上六级。
+set(MONOREPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../../../../..")
 
 # Reuse platform-agnostic core and shader packages from the monorepo.
 # 直接复用 Monorepo 中的平台无关核心库与着色器包。
@@ -33,4 +35,5 @@ target_link_libraries(fold_uvc_monitor PUBLIC
   GLESv3
   ohaudio
   hilog_ndk.z
+  usb_ndk.z
 )

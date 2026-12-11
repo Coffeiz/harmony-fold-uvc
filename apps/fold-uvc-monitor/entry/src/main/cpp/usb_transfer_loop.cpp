@@ -8,6 +8,8 @@
 #include <cstring>
 
 #include <hilog/log.h>
+#include <usb/usb_ddk_api.h>
+#include <usb/usb_ddk_types.h>
 #include <linux/usbdevice_fs.h>
 #include <poll.h>
 #include <sys/eventfd.h>
@@ -26,6 +28,8 @@ constexpr int kVideoUrbCount = 8;
 constexpr int kVideoIsoPacketsPerUrb = 32;
 constexpr size_t kBulkUrbBytes = 16384;
 constexpr int kAudioUrbCount = 4;
+constexpr int kDdkVideoThreads = 3;
+constexpr size_t kDdkChunkBytes = 16384;
 constexpr int kAudioIsoPacketsPerUrb = 8;
 
 int64_t NowSteadyNs() {
@@ -121,21 +125,54 @@ UsbTransferLoop::~UsbTransferLoop() {
   Stop();
 }
 
-bool UsbTransferLoop::Start(int usb_fd, const std::vector<uint8_t>& raw_config_descriptor,
+bool UsbTransferLoop::Start(int usb_fd, uint64_t ddk_device_id, bool push_mode,
+                            const std::vector<uint8_t>& raw_config_descriptor,
                             FrameSlotPool* pool, VideoRenderer* renderer,
                             AudioPassthrough* audio, PipelineControls* controls,
                             PipelineStats* stats) {
   Stop();
+  ddk_device_id_ = ddk_device_id;
+  push_mode_ = push_mode;
   if (usb_fd < 0 || raw_config_descriptor.empty() || pool == nullptr) {
     return false;
   }
 
   uvc::UsbConfigurationDescription parsed;
+
+  // Some usbManager implementations return a raw descriptor blob that starts
+  // with the 18-byte device descriptor followed by the configuration
+  // descriptor. Resync to the configuration header when that happens.
+  // 部分 usbManager 实现返回的原始描述符以 18 字节设备描述符开头、后接配置
+  // 描述符；出现该情况时重同步到配置描述符头。
+  const uint8_t* desc_data = raw_config_descriptor.data();
+  size_t desc_length = raw_config_descriptor.size();
+  if (desc_length >= 20 && desc_data[0] == 18 && desc_data[1] == 0x01 &&
+      desc_data[18] == 9 && desc_data[19] == 0x02) {
+    desc_data += 18;
+    desc_length -= 18;
+  }
+
+  // Bounded hex head dump for on-device debugging (first 64 bytes).
+  // 有界的十六进制头部转储，便于真机调试（前 64 字节）。
+  {
+    char hex[3 * 64 + 1] = {0};
+    const size_t dump_len = desc_length < 64 ? desc_length : 64;
+    static const char* kHexDigits = "0123456789abcdef";
+    for (size_t i = 0; i < dump_len; ++i) {
+      hex[i * 3] = kHexDigits[(desc_data[i] >> 4) & 0x0F];
+      hex[i * 3 + 1] = kHexDigits[desc_data[i] & 0x0F];
+      hex[i * 3 + 2] = (i + 1 == dump_len) ? '\0' : ' ';
+    }
+    OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
+                 "config descriptor len=%{public}d head=%{public}s",
+                 static_cast<int>(desc_length), hex);
+  }
+
   const uvc::ParseStatus st = uvc::DescriptorParser::Parse(
-      raw_config_descriptor.data(), raw_config_descriptor.size(), &parsed);
+      desc_data, desc_length, &parsed);
   if (st != uvc::ParseStatus::kOk) {
     OH_LOG_Print(LOG_APP, LOG_ERROR, kLogDomain, kLogTag,
-                 "DescriptorParser::Parse failed: %d", static_cast<int>(st));
+                 "DescriptorParser::Parse failed: %{public}d", static_cast<int>(st));
     return false;
   }
 
@@ -144,6 +181,34 @@ bool UsbTransferLoop::Start(int usb_fd, const std::vector<uint8_t>& raw_config_d
     OH_LOG_Print(LOG_APP, LOG_ERROR, kLogDomain, kLogTag, "No valid UVC video mode");
     return false;
   }
+
+  // Dump every parsed VS interface / alt setting for bring-up debugging.
+  // 输出每个解析出的 VS 接口 / 备用设置，便于联调定位。
+  for (const auto& vs : parsed.videoStreaming) {
+    OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
+                 "VS iface=%{public}u alts=%{public}d formats=%{public}d",
+                 static_cast<unsigned>(vs.interfaceNumber),
+                 static_cast<int>(vs.altSettings.size()),
+                 static_cast<int>(vs.formats.size()));
+    for (const auto& alt : vs.altSettings) {
+      OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
+                   "  alt=%{public}u hasEp=%{public}d ep=0x%{public}x "
+                   "iso=%{public}d bulk=%{public}d mps=%{public}u interval=%{public}u",
+                   static_cast<unsigned>(alt.altSetting), alt.hasEndpoint ? 1 : 0,
+                   alt.hasEndpoint ? static_cast<unsigned>(alt.endpoint.address) : 0u,
+                   alt.hasEndpoint ? (alt.endpoint.IsIsochronous() ? 1 : 0) : 0,
+                   alt.hasEndpoint ? (alt.endpoint.IsBulk() ? 1 : 0) : 0,
+                   alt.hasEndpoint ? static_cast<unsigned>(alt.endpoint.rawMaxPacketSize) : 0u,
+                   alt.hasEndpoint ? static_cast<unsigned>(alt.endpoint.interval) : 0u);
+    }
+  }
+  OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
+               "selected video: iface=%{public}u %{public}ux%{public}u yuy2=%{public}d "
+               "maxFrame=%{public}d bps=%{public}u",
+               static_cast<unsigned>(video_sel.interfaceNumber),
+               static_cast<unsigned>(video_sel.width), static_cast<unsigned>(video_sel.height),
+               video_sel.isYuy2 ? 1 : 0, static_cast<int>(video_sel.maxVideoFrameSize),
+               static_cast<unsigned>(video_sel.frameInterval100ns));
   const uvc::AudioSelection audio_sel = uvc::StreamSelector::SelectAudioStream(parsed, 48000);
 
   pool_ = pool;
@@ -191,6 +256,53 @@ void UsbTransferLoop::Stop() {
   if (audio_ != nullptr) {
     audio_->Stop();
   }
+  {
+    std::lock_guard<std::mutex> guard(feed_mutex_);
+    push_assembler_.reset();
+  }
+}
+
+
+void UsbTransferLoop::DdkVideoWorker(uint64_t interface_handle, uint8_t endpoint,
+                                     uvc::FrameAssembler* assembler, void* emit_ctx_raw) {
+  auto* ctx = static_cast<FrameEmitContext*>(emit_ctx_raw);
+  UsbDeviceMemMap* map = nullptr;
+  if (OH_Usb_CreateDeviceMemMap(ddk_device_id_, kDdkChunkBytes, &map) != 0 || map == nullptr) {
+    OH_LOG_Print(LOG_APP, LOG_ERROR, kLogDomain, kLogTag, "DDK CreateDeviceMemMap failed");
+    return;
+  }
+  UsbRequestPipe pipe{};
+  pipe.interfaceHandle = interface_handle;
+  pipe.endpoint = endpoint;
+  pipe.timeout = 200;
+  while (!ddk_stop_.load(std::memory_order_acquire) &&
+         running_.load(std::memory_order_acquire)) {
+    map->offset = 0;
+    const int32_t rc = OH_Usb_SendPipeRequest(&pipe, map);
+    if (rc != 0) {
+      OH_LOG_Print(LOG_APP, LOG_WARN, kLogDomain, kLogTag,
+                   "DDK SendPipeRequest failed rc=%{public}d", rc);
+      break;
+    }
+    if (map->offset > 0) {
+      std::lock_guard<std::mutex> guard(feed_mutex_);
+      assembler->Feed(map->address, map->offset, ctx, OnCompleteVideoFrame);
+    }
+  }
+  OH_Usb_DestroyDeviceMemMap(map);
+}
+
+bool UsbTransferLoop::PushVideoBytes(const uint8_t* data, size_t size) {
+  if (data == nullptr || size == 0) {
+    return false;
+  }
+  std::lock_guard<std::mutex> guard(feed_mutex_);
+  if (push_assembler_ == nullptr) {
+    return false;
+  }
+  FrameEmitContext ctx{push_assembler_ ? pool_ : nullptr, renderer_, stats_, push_video_sel_};
+  push_assembler_->Feed(data, size, &ctx, OnCompleteVideoFrame);
+  return true;
 }
 
 void UsbTransferLoop::TransferLoop(int usb_fd, uvc::UsbConfigurationDescription parsed,
@@ -198,12 +310,18 @@ void UsbTransferLoop::TransferLoop(int usb_fd, uvc::UsbConfigurationDescription 
                                    uvc::AudioSelection audio_sel) {
   setpriority(PRIO_PROCESS, 0, -10);
 
-  if (!ClaimInterface(usb_fd, video_sel.interfaceNumber)) {
-    OH_LOG_Print(LOG_APP, LOG_ERROR, kLogDomain, kLogTag,
-                 "Failed to claim video interface %u (errno=%d)",
-                 video_sel.interfaceNumber, errno);
-    running_.store(false, std::memory_order_release);
-    return;
+  // The ArkTS side claims every interface through usbManager before starting
+  // the session (required on HarmonyOS: the raw USBDEVFS_CLAIMINTERFACE alone
+  // makes bulk URBs fail with EPROTO). Claim here only as a best-effort
+  // fallback for platforms without the usbManager claim (e.g. plain Linux).
+  // ArkTS 侧在启动会话前已通过 usbManager 声明所有接口（鸿蒙上必须如此：仅靠
+  // USBDEVFS_CLAIMINTERFACE 会让批量 URB 报 EPROTO）。此处仅作为无
+  // usbManager 声明环境（如桌面 Linux）的最佳努力回退。
+  if (!push_mode_ && !ClaimInterface(usb_fd, video_sel.interfaceNumber)) {
+    OH_LOG_Print(LOG_APP, LOG_WARN, kLogDomain, kLogTag,
+                 "USBDEVFS_CLAIMINTERFACE video iface=%{public}u failed (errno=%{public}d); "
+                 "assuming ArkTS usbManager claim is in effect",
+                 static_cast<unsigned>(video_sel.interfaceNumber), errno);
   }
 
   // Negotiate VS_PROBE_CONTROL & VS_COMMIT_CONTROL.
@@ -252,6 +370,14 @@ void UsbTransferLoop::TransferLoop(int usb_fd, uvc::UsbConfigurationDescription 
     return;
   }
 
+  OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
+               "negotiated: dwMaxPayloadTransferSize=%{public}u maxFrame=%{public}u "
+               "interval=%{public}u altSel=%{public}u bw=%{public}u",
+               static_cast<unsigned>(negotiated.dwMaxPayloadTransferSize),
+               static_cast<unsigned>(negotiated.dwMaxVideoFrameSize),
+               static_cast<unsigned>(negotiated.dwFrameInterval), static_cast<unsigned>(alt_sel.altSetting),
+               static_cast<unsigned>(alt_sel.bandwidthPerMicroframe));
+
   // Configure FrameAssembler before URB submission (allocation happens here only).
   // 提交 URB 前配置拼帧器（仅此处发生内存分配）。
   uvc::FrameAssembler assembler;
@@ -261,6 +387,13 @@ void UsbTransferLoop::TransferLoop(int usb_fd, uvc::UsbConfigurationDescription 
   acfg.expectedFrameBytes = video_sel.expectedFrameBytes;
   assembler.Configure(acfg);
 
+  {
+    std::lock_guard<std::mutex> guard(feed_mutex_);
+    push_assembler_ = std::make_unique<uvc::FrameAssembler>();
+    push_assembler_->Configure(acfg);
+    push_video_sel_ = video_sel;
+  }
+
   FrameEmitContext emit_ctx;
   emit_ctx.pool = pool_;
   emit_ctx.renderer = renderer_;
@@ -269,7 +402,7 @@ void UsbTransferLoop::TransferLoop(int usb_fd, uvc::UsbConfigurationDescription 
 
   // Optional UAC audio setup. / 可选 UAC 音频流配置。
   bool audio_claimed = false;
-  if (audio_sel.valid && audio_ != nullptr) {
+  if (!push_mode_ && audio_sel.valid && audio_ != nullptr) {
     if (ClaimInterface(usb_fd, audio_sel.interfaceNumber)) {
       if (SetAltSetting(usb_fd, audio_sel.interfaceNumber, audio_sel.altSetting)) {
         uint8_t rate_buf[3]{};
@@ -286,6 +419,39 @@ void UsbTransferLoop::TransferLoop(int usb_fd, uvc::UsbConfigurationDescription 
     }
   }
 
+  // Engage the USB DDK bulk path when available: on HarmonyOS the usbManager
+  // fd rejects bulk URBs with EPROTO (-71), while OH_Usb_SendPipeRequest works.
+  // 在可用时启用 USB DDK 批量路径：鸿蒙上 usbManager 的 fd 会对批量 URB 返回
+  // EPROTO(-71)，而 OH_Usb_SendPipeRequest 可正常工作。
+  bool ddk_video = false;
+  uint64_t ddk_handle = 0;
+  std::vector<std::thread> ddk_threads;
+  if (!push_mode_ && ddk_device_id_ != 0 && alt_sel.valid && alt_sel.endpoint.IsBulk()) {
+    const int32_t ddk_init_rc = OH_Usb_Init();
+    if (ddk_init_rc == 0) {
+      if (OH_Usb_ClaimInterface(ddk_device_id_, video_sel.interfaceNumber, &ddk_handle) == 0) {
+        OH_Usb_SelectInterfaceSetting(ddk_handle, alt_sel.altSetting);
+        ddk_video = true;
+        ddk_stop_.store(false, std::memory_order_release);
+        OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
+                     "USB DDK bulk path engaged: iface=%{public}u ep=0x%{public}x "
+                     "threads=%{public}d",
+                     static_cast<unsigned>(video_sel.interfaceNumber),
+                     static_cast<unsigned>(alt_sel.endpoint.address), kDdkVideoThreads);
+        for (int i = 0; i < kDdkVideoThreads; ++i) {
+          ddk_threads.emplace_back(&UsbTransferLoop::DdkVideoWorker, this, ddk_handle,
+                                   alt_sel.endpoint.address, &assembler, &emit_ctx);
+        }
+      } else {
+        OH_LOG_Print(LOG_APP, LOG_WARN, kLogDomain, kLogTag,
+                     "DDK ClaimInterface failed for video iface");
+      }
+    } else {
+      OH_LOG_Print(LOG_APP, LOG_WARN, kLogDomain, kLogTag,
+                   "OH_Usb_Init failed rc=%{public}d", ddk_init_rc);
+    }
+  }
+
   // Pre-allocate all video & audio URBs. / 预分配全部音视频 URB。
   std::vector<UrbSlot> urbs;
   const bool is_iso = alt_sel.endpoint.IsIsochronous();
@@ -294,7 +460,7 @@ void UsbTransferLoop::TransferLoop(int usb_fd, uvc::UsbConfigurationDescription 
       is_iso ? video_pkt_size * kVideoIsoPacketsPerUrb : kBulkUrbBytes;
 
   urbs.reserve(kVideoUrbCount + (audio_claimed ? kAudioUrbCount : 0));
-  for (int i = 0; i < kVideoUrbCount; ++i) {
+  for (int i = 0; i < (!push_mode_ && !ddk_video ? kVideoUrbCount : 0); ++i) {
     UrbSlot slot;
     slot.kind = UrbSlot::Kind::kVideo;
     slot.buffer.resize(video_buf_size, 0);
@@ -343,9 +509,25 @@ void UsbTransferLoop::TransferLoop(int usb_fd, uvc::UsbConfigurationDescription 
       slot.inFlight = true;
     } else {
       OH_LOG_Print(LOG_APP, LOG_ERROR, kLogDomain, kLogTag,
-                   "USBDEVFS_SUBMITURB failed (errno=%d)", errno);
+                   "USBDEVFS_SUBMITURB failed (errno=%{public}d)", errno);
     }
   }
+  OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
+               "URB loop armed: iso=%{public}d video_urbs=%{public}d audio_urbs=%{public}d "
+               "pkt=%{public}d alt=%{public}d",
+               is_iso ? 1 : 0, kVideoUrbCount, audio_claimed ? kAudioUrbCount : 0,
+               static_cast<int>(video_pkt_size), static_cast<int>(alt_sel.altSetting));
+
+  // Periodic pipeline diagnostics (1 Hz): makes on-device bring-up debuggable.
+  // 每秒一次的管线诊断日志：便于真机联调定位。
+  int64_t diag_next_ns = NowSteadyNs() + 1000000000LL;
+  uint64_t diag_urbs = 0;
+  uint64_t diag_payload_bytes = 0;
+  uint64_t diag_emit_before = 0;
+  uint64_t diag_bad_status = 0;
+  int diag_last_status = 0;
+  int video_urb_errors = 0;
+  bool video_urbs_disabled = false;
 
   pollfd fds[2]{};
   fds[0].fd = usb_fd;
@@ -391,6 +573,14 @@ void UsbTransferLoop::TransferLoop(int usb_fd, uvc::UsbConfigurationDescription 
       }
       UrbSlot& slot = urbs[idx];
       slot.inFlight = false;
+      if (slot.kind == UrbSlot::Kind::kVideo) {
+        ++diag_urbs;
+        diag_payload_bytes += static_cast<uint64_t>(completed->actual_length);
+        if (completed->status != 0) {
+          ++diag_bad_status;
+          diag_last_status = completed->status;
+        }
+      }
 
       if (completed->status == 0) {
         if (slot.kind == UrbSlot::Kind::kVideo) {
@@ -432,13 +622,55 @@ void UsbTransferLoop::TransferLoop(int usb_fd, uvc::UsbConfigurationDescription 
         }
       }
 
-      if (running_.load(std::memory_order_acquire)) {
+      if (slot.kind == UrbSlot::Kind::kVideo && completed->status != 0) {
+        ++video_urb_errors;
+        if (!video_urbs_disabled && video_urb_errors >= 4) {
+          video_urbs_disabled = true;
+          OH_LOG_Print(LOG_APP, LOG_WARN, kLogDomain, kLogTag,
+                       "video URBs disabled after repeated errors (status=%{public}d); "
+                       "streaming must go through usbManager.bulkTransfer",
+                       completed->status);
+        }
+      }
+
+      if (running_.load(std::memory_order_acquire) &&
+          !(slot.kind == UrbSlot::Kind::kVideo && video_urbs_disabled)) {
         if (ioctl(usb_fd, USBDEVFS_SUBMITURB, completed) == 0) {
           slot.inFlight = true;
         }
       }
     }
+
+    if (NowSteadyNs() >= diag_next_ns) {
+      diag_next_ns += 1000000000LL;
+      const uint64_t emitted = assembler.FramesEmitted();
+      OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
+                   "diag: video_urbs=%{public}llu emitted=%{public}llu dropped=%{public}llu "
+                   "framesRendered=%{public}llu",
+                   static_cast<unsigned long long>(diag_urbs),
+                   static_cast<unsigned long long>(emitted),
+                   static_cast<unsigned long long>(assembler.FramesDropped()),
+                   static_cast<unsigned long long>(stats_ != nullptr
+                                                       ? stats_->framesRendered.load()
+                                                       : 0));
+      OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
+                   "diag2: bytes=%{public}llu badStatus=%{public}llu lastStatus=%{public}d",
+                   static_cast<unsigned long long>(diag_payload_bytes),
+                   static_cast<unsigned long long>(diag_bad_status), diag_last_status);
+      diag_emit_before = emitted;
+    }
   }
+
+  ddk_stop_.store(true, std::memory_order_release);
+  for (auto& t : ddk_threads) {
+    if (t.joinable()) {
+      t.join();
+    }
+  }
+  if (ddk_video) {
+    OH_Usb_ReleaseInterface(ddk_handle);
+  }
+  OH_Usb_Release();
 
   // Cancel and reap all in-flight URBs before resetting alt settings.
   // 复位备用设置前，先取消并回收所有在途 URB。

@@ -23,6 +23,9 @@ export interface UsbSessionInfo {
  */
 export class UsbDeviceHelper {
   private activePipe: usbManager.USBDevicePipe | null = null;
+  private claimedInterfaces: Array<usbManager.USBInterface> = [];
+  private bulkPumping: boolean = false;
+  private lastBulkBytes: number = 0;
   private activeDeviceName: string = '';
   private subscriber: commonEventManager.CommonEventSubscriber | null = null;
   private onStatusChange: ((info: UsbSessionInfo) => void) | null = null;
@@ -115,10 +118,33 @@ export class UsbDeviceHelper {
         return false;
       }
 
+      // HarmonyOS usbfs proxies endpoint access through usbManager: every
+      // interface carrying a streaming endpoint must be claimed here (the raw
+      // USBDEVFS_CLAIMINTERFACE ioctl alone is rejected with EPROTO on bulk
+      // endpoints). Claim all interfaces of the active configuration.
+      // HarmonyOS 的 usbfs 通过 usbManager 代理端点访问：携带流端点的接口必须
+      // 在此声明（仅靠 USBDEVFS_CLAIMINTERFACE ioctl 时批量端点会报 EPROTO）。
+      // 这里声明当前配置的全部接口。
+      this.claimedInterfaces = [];
+      const activeConfig = dev.configs[0];
+      if (activeConfig && activeConfig.interfaces) {
+        for (const iface of activeConfig.interfaces) {
+          try {
+            const claimRet = usbManager.claimInterface(pipe, iface, true);
+            hilog.info(DOMAIN, TAG, 'claimInterface id=%{public}d ret=%{public}d',
+                       iface.id, claimRet);
+            this.claimedInterfaces.push(iface);
+          } catch (claimErr) {
+            hilog.warn(DOMAIN, TAG, 'claimInterface id=%{public}d failed: %{public}s',
+                       iface.id, JSON.stringify(claimErr));
+          }
+        }
+      }
+
       // Copy into a tightly-sized ArrayBuffer for NAPI transfer.
       // 拷贝到精确长度的 ArrayBuffer 传给 NAPI 层。
       const descCopy = rawDesc.slice(0);
-      const started = nativeMonitor.startSession(usbFd, descCopy.buffer);
+      const started = nativeMonitor.startSession(usbFd, dev.busNum, dev.devAddress, descCopy.buffer, true);
       if (!started) {
         usbManager.closePipe(pipe);
         this.emitStatus(false, dev.name, dev.vendorId, dev.productId,
@@ -128,6 +154,7 @@ export class UsbDeviceHelper {
 
       this.activePipe = pipe;
       this.activeDeviceName = dev.name;
+      this.startBulkPump(pipe, dev);
       this.emitStatus(true, dev.name, dev.vendorId, dev.productId,
         `已连接 ${dev.productName || 'UVC Capture'} (VID=${dev.vendorId.toString(16)})`);
       return true;
@@ -140,11 +167,81 @@ export class UsbDeviceHelper {
     }
   }
 
+  /**
+   * Pumps UVC bulk payload bytes through usbManager.bulkTransfer when the raw
+   * usbfs URB path is unavailable (HarmonyOS returns EPROTO for bulk URBs on
+   * the usbManager fd). Frames still assemble natively.
+   * 当原生 usbfs URB 路径不可用（鸿蒙对 usbManager fd 的批量 URB 返回 EPROTO）
+   * 时，通过 usbManager.bulkTransfer 泵取 UVC 载荷字节；拼帧仍由 Native 完成。
+   */
+  private startBulkPump(pipe: usbManager.USBDevicePipe, dev: usbManager.USBDevice): void {
+    const bulkEp = this.findVideoBulkInEndpoint(dev);
+    if (!bulkEp) {
+      hilog.warn(DOMAIN, TAG, 'no bulk IN video endpoint found; pump not started');
+      return;
+    }
+    hilog.info(DOMAIN, TAG, 'bulk pump start endpoint=0x%{public}x mps=%{public}d',
+               bulkEp.address, bulkEp.maxPacketSize);
+    this.bulkPumping = true;
+    const chunk = new Uint8Array(16384);
+    const loop = async (): Promise<void> => {
+      while (this.bulkPumping && this.activePipe === pipe) {
+        try {
+          const n = await usbManager.bulkTransfer(pipe, bulkEp, chunk, 200);
+          if (n > 0) {
+            this.lastBulkBytes += n;
+            nativeMonitor.pushVideoBytes(chunk.buffer.slice(0, n));
+          }
+        } catch (e) {
+          hilog.warn(DOMAIN, TAG, 'bulkTransfer error: %{public}s', JSON.stringify(e));
+          break;
+        }
+      }
+      hilog.info(DOMAIN, TAG, 'bulk pump stopped total=%{public}d', this.lastBulkBytes);
+    };
+    void loop();
+  }
+
+  private findVideoBulkInEndpoint(dev: usbManager.USBDevice): usbManager.USBEndpoint | null {
+    if (!dev.configs || dev.configs.length === 0) {
+      return null;
+    }
+    const cfg = dev.configs[0];
+    if (!cfg.interfaces) {
+      return null;
+    }
+    for (const iface of cfg.interfaces) {
+      if (iface.clazz !== USB_CLASS_VIDEO) {
+        continue;
+      }
+      if (!iface.endpoints) {
+        continue;
+      }
+      for (const ep of iface.endpoints) {
+        // direction IN and bulk transfer type (attributes & 0x03 == 0x02)
+        if (ep.direction === usbManager.USBRequestDirection.USB_REQUEST_DIR_FROM_DEVICE &&
+            (ep.attributes & 0x3) === 0x2) {
+          return ep;
+        }
+      }
+    }
+    return null;
+  }
+
   public disconnect(): void {
     // Always stop native threads before closing the USB pipe fd!
     // 必须先停止 Native 线程并释放接口，再关闭 USB pipe！
+    this.bulkPumping = false;
     nativeMonitor.stopSession();
     if (this.activePipe !== null) {
+      for (const iface of this.claimedInterfaces) {
+        try {
+          usbManager.releaseInterface(this.activePipe, iface);
+        } catch (releaseErr) {
+          hilog.warn(DOMAIN, TAG, 'releaseInterface failed: ' + JSON.stringify(releaseErr));
+        }
+      }
+      this.claimedInterfaces = [];
       try {
         usbManager.closePipe(this.activePipe);
       } catch (e) {
