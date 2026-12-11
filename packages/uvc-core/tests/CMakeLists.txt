@@ -4,7 +4,8 @@ add_executable(uvc_core_tests
   test_main.cpp
   test_descriptor_parser.cpp
   test_frame_assembler.cpp
-  test_ring_buffer.cpp)
+  test_ring_buffer.cpp
+  test_stream_control.cpp)
 
 target_link_libraries(uvc_core_tests PRIVATE uvc_core Threads::Threads)
 
