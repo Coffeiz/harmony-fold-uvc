@@ -1,0 +1,6 @@
+{
+  "name": "libfold_uvc_monitor.so",
+  "types": "./Index.d.ts",
+  "version": "1.0.0",
+  "description": "Native UVC/UAC ultra-low-latency pipeline for Fold UVC Monitor"
+}

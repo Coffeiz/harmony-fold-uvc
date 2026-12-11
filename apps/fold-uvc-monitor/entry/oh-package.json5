@@ -1,0 +1,11 @@
+{
+  "name": "entry",
+  "version": "1.0.0",
+  "description": "Entry module for Fold UVC Monitor",
+  "main": "",
+  "author": "",
+  "license": "MIT",
+  "dependencies": {
+    "libfold_uvc_monitor.so": "file:./src/main/cpp/types/libfold_uvc_monitor"
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "Fold UVC Monitor Entry Module"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "Ultra-low-latency USB UVC Monitor"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "Fold UVC Monitor"
+    }
+  ]
+}

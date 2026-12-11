@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Generic USB Video Class (UVC) device filter; intentionally does NOT hardcode
+  MS2130 VID/PID so any standard HDMI-to-USB capture card triggers auto-launch.
+  通用 USB 视频类（UVC）设备过滤配置；刻意不写死 MS2130 的 VID/PID，确保所有
+  标准 UVC 采集卡插入时均可触发自动弹窗拉起。
+-->
+<resources>
+  <!-- USB Class 14 (0x0E) = Video, SubClass 1 = VideoControl -->
+  <usb-device class="14" subclass="1" />
+  <!-- Composite UVC devices declare class 239 (0xEF Misc) / subclass 2 (IAD) -->
+  <usb-device class="239" subclass="2" protocol="1" />
+</resources>

@@ -1,0 +1,295 @@
+// HarmonyOS NAPI entry point and XComponent surface lifecycle bridge.
+// 鸿蒙 NAPI 入口与 XComponent Surface 生命周期桥接。
+
+#include <cstdint>
+#include <cstring>
+#include <mutex>
+#include <vector>
+
+#include <ace/xcomponent/native_interface_xcomponent.h>
+#include <hilog/log.h>
+#include <napi/native_api.h>
+#include <native_window/external_window.h>
+
+#include "audio_passthrough.h"
+#include "frame_slot_pool.h"
+#include "pipeline_types.h"
+#include "usb_transfer_loop.h"
+#include "video_renderer.h"
+
+namespace {
+
+constexpr unsigned int kLogDomain = 0xFF00;
+constexpr const char* kLogTag = "FoldUvcNapi";
+
+struct AppNativeEngine {
+  std::mutex lifecycleMutex;
+  OHNativeWindow* window = nullptr;
+  uint32_t surfaceWidth = 0;
+  uint32_t surfaceHeight = 0;
+
+  monitor::PipelineControls controls;
+  monitor::PipelineStats stats;
+  monitor::FrameSlotPool pool;
+  monitor::VideoRenderer renderer;
+  monitor::AudioPassthrough audio;
+  monitor::UsbTransferLoop usbLoop;
+};
+
+AppNativeEngine g_engine;
+
+void OnSurfaceCreatedCB(OH_NativeXComponent* component, void* window) {
+  auto* native_win = static_cast<OHNativeWindow*>(window);
+  uint64_t w = 0;
+  uint64_t h = 0;
+  OH_NativeXComponent_GetXComponentSize(component, window, &w, &h);
+
+  std::lock_guard<std::mutex> lock(g_engine.lifecycleMutex);
+  if (g_engine.window != nullptr) {
+    g_engine.renderer.Stop();
+    OH_NativeWindow_NativeObjectUnreference(g_engine.window);
+    g_engine.window = nullptr;
+  }
+  if (native_win != nullptr) {
+    OH_NativeWindow_NativeObjectReference(native_win);
+    g_engine.window = native_win;
+    g_engine.surfaceWidth = static_cast<uint32_t>(w);
+    g_engine.surfaceHeight = static_cast<uint32_t>(h);
+    g_engine.renderer.OnSurfaceResized(g_engine.surfaceWidth, g_engine.surfaceHeight);
+    if (g_engine.usbLoop.IsRunning()) {
+      g_engine.renderer.Start(g_engine.window, &g_engine.pool,
+                              &g_engine.controls, &g_engine.stats);
+    }
+  }
+}
+
+void OnSurfaceChangedCB(OH_NativeXComponent* component, void* window) {
+  uint64_t w = 0;
+  uint64_t h = 0;
+  OH_NativeXComponent_GetXComponentSize(component, window, &w, &h);
+  g_engine.surfaceWidth = static_cast<uint32_t>(w);
+  g_engine.surfaceHeight = static_cast<uint32_t>(h);
+  g_engine.renderer.OnSurfaceResized(static_cast<uint32_t>(w), static_cast<uint32_t>(h));
+}
+
+void OnSurfaceDestroyedCB(OH_NativeXComponent* /*component*/, void* /*window*/) {
+  std::lock_guard<std::mutex> lock(g_engine.lifecycleMutex);
+  g_engine.renderer.Stop();
+  if (g_engine.window != nullptr) {
+    OH_NativeWindow_NativeObjectUnreference(g_engine.window);
+    g_engine.window = nullptr;
+  }
+}
+
+void OnDispatchTouchEventCB(OH_NativeXComponent* /*component*/, void* /*window*/) {}
+
+OH_NativeXComponent_Callback g_xcomponent_cb = {
+    OnSurfaceCreatedCB,
+    OnSurfaceChangedCB,
+    OnSurfaceDestroyedCB,
+    OnDispatchTouchEventCB,
+};
+
+// startSession(usbFd: number, rawConfigDescriptor: ArrayBuffer): boolean
+napi_value NapiStartSession(napi_env env, napi_callback_info info) {
+  size_t argc = 2;
+  napi_value args[2]{};
+  napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+
+  napi_value ret;
+  if (argc < 2) {
+    napi_get_boolean(env, false, &ret);
+    return ret;
+  }
+
+  int32_t usb_fd = -1;
+  napi_get_value_int32(env, args[0], &usb_fd);
+
+  void* buf_data = nullptr;
+  size_t buf_len = 0;
+  if (napi_get_arraybuffer_info(env, args[1], &buf_data, &buf_len) != napi_ok ||
+      buf_data == nullptr || buf_len < 9) {
+    napi_get_boolean(env, false, &ret);
+    return ret;
+  }
+
+  std::vector<uint8_t> raw_desc(static_cast<const uint8_t*>(buf_data),
+                                static_cast<const uint8_t*>(buf_data) + buf_len);
+
+  std::lock_guard<std::mutex> lock(g_engine.lifecycleMutex);
+  g_engine.usbLoop.Stop();
+  g_engine.renderer.Stop();
+
+  g_engine.stats.framesCaptured.store(0);
+  g_engine.stats.framesDropped.store(0);
+  g_engine.stats.framesRendered.store(0);
+  g_engine.stats.audioBytesReceived.store(0);
+  g_engine.stats.audioBytesOverflowed.store(0);
+
+  const bool usb_ok = g_engine.usbLoop.Start(
+      usb_fd, raw_desc, &g_engine.pool, &g_engine.renderer, &g_engine.audio,
+      &g_engine.controls, &g_engine.stats);
+  if (usb_ok && g_engine.window != nullptr) {
+    g_engine.renderer.OnSurfaceResized(g_engine.surfaceWidth, g_engine.surfaceHeight);
+    g_engine.renderer.Start(g_engine.window, &g_engine.pool,
+                            &g_engine.controls, &g_engine.stats);
+  }
+  napi_get_boolean(env, usb_ok, &ret);
+  return ret;
+}
+
+napi_value NapiStopSession(napi_env env, napi_callback_info /*info*/) {
+  std::lock_guard<std::mutex> lock(g_engine.lifecycleMutex);
+  g_engine.usbLoop.Stop();
+  g_engine.renderer.Stop();
+  napi_value undef;
+  napi_get_undefined(env, &undef);
+  return undef;
+}
+
+napi_value NapiSetAspectMode(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value args[1]{};
+  napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+  if (argc >= 1) {
+    int32_t mode = 0;
+    napi_get_value_int32(env, args[0], &mode);
+    g_engine.controls.aspectMode.store(mode, std::memory_order_relaxed);
+  }
+  napi_value undef;
+  napi_get_undefined(env, &undef);
+  return undef;
+}
+
+napi_value NapiSetPseudoHdr(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value args[1]{};
+  napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+  if (argc >= 1) {
+    double val = 0.0;
+    napi_get_value_double(env, args[0], &val);
+    g_engine.controls.pseudoHdrStrength.store(static_cast<float>(val),
+                                              std::memory_order_relaxed);
+  }
+  napi_value undef;
+  napi_get_undefined(env, &undef);
+  return undef;
+}
+
+napi_value NapiSetCrtScanline(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value args[1]{};
+  napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+  if (argc >= 1) {
+    double val = 0.0;
+    napi_get_value_double(env, args[0], &val);
+    g_engine.controls.crtScanlineIntensity.store(static_cast<float>(val),
+                                                 std::memory_order_relaxed);
+  }
+  napi_value undef;
+  napi_get_undefined(env, &undef);
+  return undef;
+}
+
+napi_value NapiSetMuted(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value args[1]{};
+  napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+  if (argc >= 1) {
+    bool muted = false;
+    napi_get_value_bool(env, args[0], &muted);
+    g_engine.controls.muted.store(muted, std::memory_order_relaxed);
+  }
+  napi_value undef;
+  napi_get_undefined(env, &undef);
+  return undef;
+}
+
+napi_value NapiSetVolume(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value args[1]{};
+  napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+  if (argc >= 1) {
+    double vol = 1.0;
+    napi_get_value_double(env, args[0], &vol);
+    g_engine.controls.volume.store(static_cast<float>(vol), std::memory_order_relaxed);
+  }
+  napi_value undef;
+  napi_get_undefined(env, &undef);
+  return undef;
+}
+
+void SetInt64Prop(napi_env env, napi_value obj, const char* key, int64_t val) {
+  napi_value v;
+  napi_create_int64(env, val, &v);
+  napi_set_named_property(env, obj, key, v);
+}
+
+napi_value NapiGetStats(napi_env env, napi_callback_info /*info*/) {
+  napi_value obj;
+  napi_create_object(env, &obj);
+  SetInt64Prop(env, obj, "framesCaptured",
+               static_cast<int64_t>(g_engine.stats.framesCaptured.load(std::memory_order_relaxed)));
+  SetInt64Prop(env, obj, "framesDropped",
+               static_cast<int64_t>(g_engine.stats.framesDropped.load(std::memory_order_relaxed)));
+  SetInt64Prop(env, obj, "framesRendered",
+               static_cast<int64_t>(g_engine.stats.framesRendered.load(std::memory_order_relaxed)));
+  SetInt64Prop(env, obj, "width",
+               static_cast<int64_t>(g_engine.stats.width.load(std::memory_order_relaxed)));
+  SetInt64Prop(env, obj, "height",
+               static_cast<int64_t>(g_engine.stats.height.load(std::memory_order_relaxed)));
+  SetInt64Prop(env, obj, "lastLatencyUs",
+               g_engine.stats.lastLatencyUs.load(std::memory_order_relaxed));
+  napi_value is_yuy2;
+  napi_get_boolean(env, g_engine.stats.isYuy2.load(std::memory_order_relaxed), &is_yuy2);
+  napi_set_named_property(env, obj, "isYuy2", is_yuy2);
+  return obj;
+}
+
+EXTERN_C_START
+static napi_value Init(napi_env env, napi_value exports) {
+  napi_property_descriptor desc[] = {
+      {"startSession", nullptr, NapiStartSession, nullptr, nullptr, nullptr, napi_default, nullptr},
+      {"stopSession", nullptr, NapiStopSession, nullptr, nullptr, nullptr, napi_default, nullptr},
+      {"setAspectMode", nullptr, NapiSetAspectMode, nullptr, nullptr, nullptr, napi_default, nullptr},
+      {"setPseudoHdr", nullptr, NapiSetPseudoHdr, nullptr, nullptr, nullptr, napi_default, nullptr},
+      {"setCrtScanline", nullptr, NapiSetCrtScanline, nullptr, nullptr, nullptr, napi_default, nullptr},
+      {"setMuted", nullptr, NapiSetMuted, nullptr, nullptr, nullptr, napi_default, nullptr},
+      {"setVolume", nullptr, NapiSetVolume, nullptr, nullptr, nullptr, napi_default, nullptr},
+      {"getStats", nullptr, NapiGetStats, nullptr, nullptr, nullptr, napi_default, nullptr},
+  };
+  napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);
+
+  // Bind XComponent native surface callbacks if ArkTS loaded via XComponent libraryname.
+  // 若经 XComponent libraryname 加载本动态库，绑定原生 Surface 回调。
+  napi_value export_instance = nullptr;
+  if (napi_get_named_property(env, exports, OH_NATIVE_XCOMPONENT_OBJ, &export_instance) ==
+          napi_ok &&
+      export_instance != nullptr) {
+    OH_NativeXComponent* xcomp = nullptr;
+    if (napi_unwrap(env, export_instance, reinterpret_cast<void**>(&xcomp)) == napi_ok &&
+        xcomp != nullptr) {
+      OH_NativeXComponent_RegisterCallback(xcomp, &g_xcomponent_cb);
+      OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag, "XComponent callback registered");
+    }
+  }
+  return exports;
+}
+EXTERN_C_END
+
+static napi_module g_module = {
+    1,
+    0,
+    nullptr,
+    nullptr,
+    Init,
+    "fold_uvc_monitor",
+    nullptr,
+    {0},
+};
+
+extern "C" __attribute__((constructor)) void RegisterFoldUvcMonitorModule(void) {
+  napi_module_register(&g_module);
+}
+
+}  // namespace
