@@ -292,3 +292,37 @@ UVC_TEST(ResetClearsInProgressFrame) {
       uvc::FeedResult::kFrameEmitted);
   UVC_EXPECT_EQ(captured.bytes, full);
 }
+
+UVC_TEST(TrailingSameFidAfterEofIsIgnored) {
+  uvc::FrameAssembler assembler;
+  uvc::AssemblerConfig config;
+  config.format = uvc::VideoFrameFormat::kYuy2;
+  config.maxFrameBytes = 64;
+  config.expectedFrameBytes = 16;
+  assembler.Configure(config);
+
+  Captured captured;
+  const Bytes frame_a(16, 0x11);
+  const Bytes trailing(4, 0xEE);
+  const Bytes frame_b(16, 0x22);
+
+  // Frame A completes with FID 0 and EOF. / 帧 A 以 FID 0 与 EOF 完成。
+  UVC_EXPECT_EQ(
+      assembler.Feed(MakePacket(false, true, false, frame_a).data(), 18, &captured, OnFrame),
+      uvc::FeedResult::kFrameEmitted);
+
+  // Trailing packet with same FID 0 must be ignored, not buffered into Frame B.
+  // 随后同 FID 0 的冗余尾包必须被忽略，不得混入下一帧。
+  UVC_EXPECT_EQ(
+      assembler.Feed(MakePacket(false, false, false, trailing).data(), 6, &captured, OnFrame),
+      uvc::FeedResult::kNeedMoreData);
+
+  // Frame B (FID 1) assembles cleanly with exact expected bytes.
+  // 帧 B（FID 1）以精确的期望字节数正常拼装。
+  UVC_EXPECT_EQ(
+      assembler.Feed(MakePacket(true, true, false, frame_b).data(), 18, &captured, OnFrame),
+      uvc::FeedResult::kFrameEmitted);
+  UVC_EXPECT_EQ(captured.calls, 2);
+  UVC_EXPECT_EQ(captured.bytes, frame_b);
+  UVC_EXPECT_EQ(assembler.FramesDropped(), 0u);
+}

@@ -25,6 +25,14 @@ constexpr size_t kMaxHeaderSize = 12; // Base + PTS + SCR. / 最大载荷头长�
 
 }  // namespace
 
+FrameAssembler::~FrameAssembler() {
+  if (buffer_ != nullptr) {
+    std::free(buffer_);
+    buffer_ = nullptr;
+  }
+  buffer_capacity_ = 0;
+}
+
 void FrameAssembler::Configure(const AssemblerConfig& config) {
   // Control-thread only: (re)allocates the staging buffer and resets state.
   // 仅限控制线程：重新分配暂存缓冲并复位状态。
@@ -139,6 +147,10 @@ FeedResult FrameAssembler::Feed(const uint8_t* packet, size_t packet_size, void*
     size_ = 0;
     frame_has_pts_ = false;
     frame_pts_ = 0;
+  } else if (!frame_open_) {
+    // Trailing packet with the same FID after EOF/drop: ignore until FID flips.
+    // EOF 或丢弃后收到同 FID 的冗余尾包：忽略，等待 FID 翻转开启新帧。
+    return FeedResult::kNeedMoreData;
   }
 
   if (has_err) {
@@ -158,7 +170,7 @@ FeedResult FrameAssembler::Feed(const uint8_t* packet, size_t packet_size, void*
   // 追加载荷头之后的数据；超出容量时标记帧损坏而非越界写入。
   const size_t data_size = packet_size - header_length;
   if (data_size > 0) {
-    if (size_ + data_size > buffer_capacity_) {
+    if (data_size > buffer_capacity_ - size_) {
       corrupted_ = true;
     } else {
       std::memcpy(buffer_ + size_, packet + header_length, data_size);

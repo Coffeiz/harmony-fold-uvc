@@ -20,7 +20,7 @@ CRT 扫描线后处理，以及带比例缩放的公共直通顶点着色器。
 
 | Shader | Uniforms |
 | :-- | :-- |
-| `yuy2_to_rgba.frag` | `uYuy2Tex` (half-width `GL_RGBA8` texture packing `Y0,U,Y1,V`), `uFrameWidth`, `uBt709` (BT.601/BT.709 matrix switch). / 半宽 `GL_RGBA8` 纹理（打包 `Y0,U,Y1,V`）、帧宽、色彩矩阵选择。 |
+| `yuy2_to_rgba.frag` | `uYuy2Tex` (half-width `GL_RGBA8` texture packing `Y0,U,Y1,V`; use `GL_NEAREST`), `uFrameWidth`, `uBt709` (BT.601/BT.709 matrix switch). / 半宽 `GL_RGBA8` 纹理（打包 `Y0,U,Y1,V`，建议设为 `GL_NEAREST`）、帧宽、色彩矩阵选择。 |
 | `pseudo_hdr.frag` | `uSceneTex`, `uTexelSize`, `uStrength`. / 输入场景、纹素尺寸、强度。 |
 | `crt_scanline.frag` | `uSceneTex`, `uResolution`, `uIntensity`. / 输入场景、输出分辨率、强度。 |
 

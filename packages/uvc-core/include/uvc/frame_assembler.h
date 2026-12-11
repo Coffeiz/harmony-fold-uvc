@@ -72,6 +72,7 @@ class FrameAssembler {
                                  uint32_t pts_100ns, bool has_pts);
 
   FrameAssembler() = default;
+  ~FrameAssembler();
 
   // Non-copyable/non-movable: the staging buffer is fixed once configured.
   // 不可拷贝/移动：暂存缓冲一经配置即固定。

@@ -36,11 +36,16 @@ vec3 yuvToRgb709(float y, vec2 uv) {
 }
 
 void main() {
-  // Sample the packed texel: x is halved because the texture is half-width.
-  // 采样打包纹素：纹理为半宽，x 坐标需乘 0.5。
-  vec4 yuyv = texture(uYuy2Tex, vec2(vTexCoord.x * 0.5, vTexCoord.y));
-  float pixelIndex = floor(vTexCoord.x * uFrameWidth);
-  float y = mod(pixelIndex, 2.0) < 0.5 ? yuyv.r : yuyv.b;
+  // Fetch the packed texel by integer coordinate to avoid linear filtering
+  // across Y0/Y1 pairs (hosts should also bind uYuy2Tex with GL_NEAREST).
+  // 按整数纹素坐标读取打包纹素，避免线性插值混叠 Y0/Y1（宿主侧也建议将
+  // uYuy2Tex 设为 GL_NEAREST）。
+  ivec2 texSize = textureSize(uYuy2Tex, 0);
+  int maxX = max(int(uFrameWidth) - 1, 0);
+  int px = clamp(int(floor(vTexCoord.x * uFrameWidth)), 0, maxX);
+  int py = clamp(int(floor(vTexCoord.y * float(texSize.y))), 0, max(texSize.y - 1, 0));
+  vec4 yuyv = texelFetch(uYuy2Tex, ivec2(px >> 1, py), 0);
+  float y = (px & 1) == 0 ? yuyv.r : yuyv.b;
   vec2 uv = vec2(yuyv.g - 0.5, yuyv.a - 0.5);
 
   vec3 rgb = uBt709 ? yuvToRgb709(y, uv) : yuvToRgb601(y, uv);
