@@ -76,7 +76,8 @@ class UsbTransferLoop {
   bool push_format_decided_ = false;
   std::vector<uint8_t> push_probe_buf_;
   std::vector<uint8_t> push_mjpeg_acc_;
-  bool push_raw_yuy2_ = false; // Serializes assembler access across DDK workers. / DDK 工作线程间串行化拼帧器访问。
+  bool push_raw_yuy2_ = false;    // Push stream is identity-sliced raw YUY2. / push 流按定长切分的裸 YUY2。
+  bool push_raw_headers_ = false; // Raw fallback still carries UVC payload headers. / 裸回退流仍带 UVC 载荷头。
   std::thread thread_;
 
   FrameSlotPool* pool_ = nullptr;

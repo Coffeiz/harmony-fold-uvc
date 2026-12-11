@@ -19,6 +19,8 @@
 
 #include "uvc/descriptor_parser.h"
 
+#include "video_mode_policy.h"
+
 namespace monitor {
 namespace {
 
@@ -100,6 +102,20 @@ struct FrameEmitContext {
   uvc::VideoSelection videoSel;
 };
 
+// Returns the UVC payload header length at the start of a bulk transfer, or 0
+// when the first byte does not look like a valid bHeaderLength.
+// 返回一次批量传输起始的 UVC 载荷头长度；首字节不是合法 bHeaderLength 时返回 0。
+size_t UvcPayloadOffset(const uint8_t* data, size_t size) {
+  if (data == nullptr || size < 2) {
+    return 0;
+  }
+  const uint8_t header_len = data[0];
+  if (header_len >= 2 && header_len <= 32 && header_len < size) {
+    return header_len;
+  }
+  return 0;
+}
+
 void OnCompleteVideoFrame(void* raw_ctx, const uint8_t* frame, size_t size,
                           uint32_t /*pts_100ns*/, bool /*has_pts*/) {
   auto* ctx = static_cast<FrameEmitContext*>(raw_ctx);
@@ -175,7 +191,8 @@ bool UsbTransferLoop::Start(int usb_fd, uint64_t ddk_device_id, bool push_mode,
     return false;
   }
 
-  const uvc::VideoSelection video_sel = uvc::StreamSelector::SelectVideoStream(parsed);
+  const uvc::VideoSelection video_sel =
+      uvc::StreamSelector::SelectVideoStream(parsed, monitor::PreferredVideoMode());
   if (!video_sel.valid) {
     OH_LOG_Print(LOG_APP, LOG_ERROR, kLogDomain, kLogTag, "No valid UVC video mode");
     return false;
@@ -299,53 +316,94 @@ bool UsbTransferLoop::PushVideoBytes(const uint8_t* data, size_t size) {
   if (push_assembler_ == nullptr) {
     return false;
   }
-  // Probe the stream once: UVC payload data starts with a JPEG SOI when the
-  // device honours the committed MJPEG mode; otherwise the device keeps
-  // streaming raw uncompressed YUY2 (no payload headers) and we bypass the
-  // UVC assembler and slice fixed-size frames instead.
-  // 只探测一次流内容：若设备遵循 MJPEG 提交则数据以 JPEG SOI 开头；否则设备
-  // 仍在输出无包头的裸 YUY2，此时绕过 UVC 拼帧器按定长切帧。
+  // The negotiated format is authoritative: when YUY2 was committed, every
+  // bulk transfer carries a UVC payload header and the assembler slices frames
+  // from the header's EOF/FID bits. No JPEG probing is required.
+  // 协商格式为准：提交 YUY2 后，每次批量传输都带 UVC 载荷头，拼帧器依据
+  // 载荷头的 EOF/FID 位切帧，无需再做 JPEG 探测。
   if (!push_format_decided_) {
-    // Buffer up to 64 KiB and look for a JPEG SOI so a chunk boundary landing
-    // in the middle of a frame cannot misclassify the stream.
-    // 缓冲最多 64 KiB 并查找 JPEG SOI，避免首块恰好落在帧中间导致格式误判。
-    push_probe_buf_.insert(push_probe_buf_.end(), data, data + size);
-    bool has_soi = false;
-    for (size_t i = 0; i + 1 < push_probe_buf_.size(); ++i) {
-      if (push_probe_buf_[i] == 0xFF && push_probe_buf_[i + 1] == 0xD8) {
-        has_soi = true;
-        break;
-      }
-    }
-    if (!has_soi && push_probe_buf_.size() < 65536) {
-      return true;
-    }
-    push_format_decided_ = true;
-    const bool is_jpeg = has_soi;
-    OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
-                 "push probe: %{public}d bytes, soi=%{public}d",
-                 static_cast<int>(push_probe_buf_.size()), has_soi ? 1 : 0);
-    if (!is_jpeg) {
+    if (push_video_sel_.isYuy2) {
+      // This capture card streams uncompressed YUY2 as a headerless byte
+      // stream: every bulk transfer starts directly with pixel bytes, and
+      // frame boundaries are implied by width*height*2. Slice fixed-size
+      // frames instead of using the UVC payload-header assembler.
+      // 该采集卡的未压缩 YUY2 为无包头裸字节流：每次批量传输直接以像素开头，
+      // 帧边界由 width*height*2 隐含决定，因此按定长切帧而不是走 UVC 拼帧器。
       const size_t frame_bytes =
           static_cast<size_t>(push_video_sel_.width) * push_video_sel_.height * 2u;
-      OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
-                   "push stream is raw YUY2 (%{public}ux%{public}u, %{public}d bytes/frame)",
-                   static_cast<unsigned>(push_video_sel_.width),
-                   static_cast<unsigned>(push_video_sel_.height),
-                   static_cast<int>(frame_bytes));
+      push_format_decided_ = true;
+      push_raw_yuy2_ = true;
+      push_raw_headers_ = false;
       if (frame_bytes > 0) {
         push_raw_frame_.assign(frame_bytes, 0);
         push_raw_off_ = 0;
-        push_raw_yuy2_ = true;
-        if (stats_ != nullptr) {
-          stats_->isYuy2.store(true, std::memory_order_relaxed);
+      }
+      if (stats_ != nullptr) {
+        stats_->isYuy2.store(true, std::memory_order_relaxed);
+      }
+      OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
+                   "push stream: headerless YUY2 %{public}ux%{public}u (%{public}d bytes/frame)",
+                   static_cast<unsigned>(push_video_sel_.width),
+                   static_cast<unsigned>(push_video_sel_.height),
+                   static_cast<int>(frame_bytes));
+    } else {
+      // Probe the stream once: UVC payload data starts with a JPEG SOI when the
+      // device honours the committed MJPEG mode; otherwise the device keeps
+      // streaming raw uncompressed YUY2 and we bypass the UVC assembler and
+      // slice fixed-size frames instead.
+      // 只探测一次流内容：若设备遵循 MJPEG 提交则载荷以 JPEG SOI 开头；否则设备
+      // 仍在输出裸 YUY2，此时绕过 UVC 拼帧器按定长切帧。
+      //
+      // Buffer up to 64 KiB and look for a JPEG SOI so a chunk boundary landing
+      // in the middle of a frame cannot misclassify the stream. Headers are
+      // stripped from every chunk first so the SOI search never sees them.
+      // 缓冲最多 64 KiB 并查找 JPEG SOI，避免首块恰好落在帧中间导致格式误判；
+      // 先剥离每块的载荷头，避免干扰 SOI 搜索。
+      const size_t header_off = UvcPayloadOffset(data, size);
+      push_probe_buf_.insert(push_probe_buf_.end(), data + header_off, data + size);
+      bool has_soi = false;
+      for (size_t i = 0; i + 1 < push_probe_buf_.size(); ++i) {
+        if (push_probe_buf_[i] == 0xFF && push_probe_buf_[i + 1] == 0xD8) {
+          has_soi = true;
+          break;
+        }
+      }
+      if (!has_soi && push_probe_buf_.size() < 65536) {
+        return true;
+      }
+      push_format_decided_ = true;
+      const bool is_jpeg = has_soi;
+      OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
+                   "push probe: %{public}d bytes, soi=%{public}d",
+                   static_cast<int>(push_probe_buf_.size()), has_soi ? 1 : 0);
+      if (!is_jpeg) {
+        const size_t frame_bytes =
+            static_cast<size_t>(push_video_sel_.width) * push_video_sel_.height * 2u;
+        OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
+                     "push stream is raw YUY2 (%{public}ux%{public}u, %{public}d bytes/frame)",
+                     static_cast<unsigned>(push_video_sel_.width),
+                     static_cast<unsigned>(push_video_sel_.height),
+                     static_cast<int>(frame_bytes));
+        if (frame_bytes > 0) {
+          push_raw_frame_.assign(frame_bytes, 0);
+          push_raw_off_ = 0;
+          push_raw_yuy2_ = true;
+          push_raw_headers_ = true;
+          if (stats_ != nullptr) {
+            stats_->isYuy2.store(true, std::memory_order_relaxed);
+          }
         }
       }
     }
   }
   if (push_raw_yuy2_) {
-    const uint8_t* src = push_probe_buf_.empty() ? data : push_probe_buf_.data();
-    size_t remaining = push_probe_buf_.empty() ? size : push_probe_buf_.size();
+    // The probe buffer is already header-free; direct chunks still carry one
+    // only in the MJPEG-misdetected fallback (headerless YUY2 does not).
+    // 探测缓冲已剥离载荷头；仅 MJPEG 误判回退时后续块仍需剥离，裸 YUY2 不需要。
+    const size_t header_off =
+        push_probe_buf_.empty() && push_raw_headers_ ? UvcPayloadOffset(data, size) : 0;
+    const uint8_t* src = push_probe_buf_.empty() ? data + header_off : push_probe_buf_.data();
+    size_t remaining = push_probe_buf_.empty() ? size - header_off : push_probe_buf_.size();
     push_probe_buf_.clear();
     while (remaining > 0 && !push_raw_frame_.empty()) {
       const size_t space = push_raw_frame_.size() - push_raw_off_;

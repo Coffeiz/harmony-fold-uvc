@@ -265,65 +265,72 @@ export class UsbDeviceHelper {
                bulkEp.address, bulkEp.maxPacketSize);
     this.bulkPumping = true;
     const session = ++this.bulkSessionId;
+    // Uncompressed YUY2 at 720p30 needs ~55 MB/s. A single in-flight 16 KiB
+    // bulk request is IPC-latency bound (~9 MB/s observed), so keep a small
+    // pool of concurrent requests to saturate the link.
+    // 720p30 未压缩 YUY2 约需 55 MB/s；单个在途 16 KiB 请求受 IPC 往返延迟限制
+    // （实测约 9 MB/s），因此维持多个并发请求以跑满链路。
+    const maxInFlight = 6;
+    let inFlight = 0;
     let attempts = 0;
-    let inFlight = false;
-    const submitNext = (): void => {
+    const pump = (): void => {
       if (!this.bulkPumping || this.bulkSessionId !== session || this.activePipe !== pipe) {
         hilog.info(DOMAIN, TAG,
                    'bulk pump stopped session=%{public}d attempts=%{public}d total=%{public}d',
                    session, attempts, this.lastBulkBytes);
         return;
       }
-      if (inFlight) {
-        return;
-      }
-      inFlight = true;
-      const chunk = new Uint8Array(16384);
-      const params: usbManager.UsbDataTransferParams = {
-        devPipe: pipe,
-        flags: usbManager.UsbTransferFlags.USB_TRANSFER_SHORT_NOT_OK,
-        endpoint: bulkEp.address,
-        type: usbManager.UsbEndpointTransferType.TRANSFER_TYPE_BULK,
-        timeout: 100,
-        length: chunk.length,
-        userData: new Uint8Array(0),
-        buffer: chunk,
-        isoPacketCount: 0,
-        callback: (err: Error, data: usbManager.SubmitTransferCallback) => {
-          inFlight = false;
-          if (err) {
-            if (attempts < 5) {
-              hilog.warn(DOMAIN, TAG, 'usbSubmitTransfer error: %{public}s', err.message);
+      while (inFlight < maxInFlight) {
+        inFlight++;
+        const chunk = new Uint8Array(16384);
+        const params: usbManager.UsbDataTransferParams = {
+          devPipe: pipe,
+          flags: usbManager.UsbTransferFlags.USB_TRANSFER_SHORT_NOT_OK,
+          endpoint: bulkEp.address,
+          type: usbManager.UsbEndpointTransferType.TRANSFER_TYPE_BULK,
+          timeout: 100,
+          length: chunk.length,
+          userData: new Uint8Array(0),
+          buffer: chunk,
+          isoPacketCount: 0,
+          callback: (err: Error, data: usbManager.SubmitTransferCallback) => {
+            inFlight--;
+            if (err) {
+              if (attempts < 5) {
+                hilog.warn(DOMAIN, TAG, 'usbSubmitTransfer error: %{public}s', err.message);
+              }
+              attempts++;
+              setTimeout(pump, 5);
+              return;
+            }
+            if (attempts < 3) {
+              let hex = '';
+              const n = Math.min(32, data.actualLength);
+              for (let i = 0; i < n; i++) {
+                hex += chunk[i].toString(16).padStart(2, '0') + ' ';
+              }
+              hilog.info(DOMAIN, TAG, 'xfer status=%{public}d len=%{public}d head=%{public}s',
+                         data.status, data.actualLength, hex);
+            }
+            if (data.actualLength > 0) {
+              this.lastBulkBytes += data.actualLength;
+              nativeMonitor.pushVideoBytes(chunk.buffer.slice(0, data.actualLength));
             }
             attempts++;
-            setTimeout(submitNext, 5);
-            return;
-          }
-          if (attempts < 3) {
-            let hex = '';
-            const n = Math.min(32, data.actualLength);
-            for (let i = 0; i < n; i++) {
-              hex += chunk[i].toString(16).padStart(2, '0') + ' ';
-            }
-            hilog.info(DOMAIN, TAG, 'xfer status=%{public}d len=%{public}d head=%{public}s',
-                       data.status, data.actualLength, hex);
-          }
-          if (data.actualLength > 0) {
-            this.lastBulkBytes += data.actualLength;
-            nativeMonitor.pushVideoBytes(chunk.buffer.slice(0, data.actualLength));
-          }
-          attempts++;
-          submitNext();
-        },
-      };
-      try {
-        usbManager.usbSubmitTransfer(params);
-      } catch (e) {
-        hilog.warn(DOMAIN, TAG, 'usbSubmitTransfer throw: %{public}s', JSON.stringify(e));
-        this.bulkPumping = false;
+            pump();
+          },
+        };
+        try {
+          usbManager.usbSubmitTransfer(params);
+        } catch (e) {
+          inFlight--;
+          hilog.warn(DOMAIN, TAG, 'usbSubmitTransfer throw: %{public}s', JSON.stringify(e));
+          this.bulkPumping = false;
+          return;
+        }
       }
     };
-    submitNext();
+    pump();
   }
 
   private findVideoBulkInEndpoint(dev: usbManager.USBDevice): usbManager.USBEndpoint | null {

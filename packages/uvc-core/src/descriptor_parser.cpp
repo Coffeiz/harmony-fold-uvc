@@ -166,7 +166,7 @@ ParseStatus Walk(const uint8_t* config_data, size_t config_length,
               break;
             }
             case kVsFormatUncompressed: {
-              if (b_length < 26) {
+              if (b_length < 27) {
                 return ParseStatus::kTruncated;
               }
               VideoFormatDesc fmt;
@@ -175,7 +175,13 @@ ParseStatus Walk(const uint8_t* config_data, size_t config_length,
               // NOT necessarily the ordinal position inside the interface.
               // bFormatIndex 是描述符偏移 3 的字段，不一定等于接口内的出现顺序。
               fmt.formatIndex = d[3];
-              std::copy(d + 9, d + 25, fmt.guid.begin());
+              // VS_FORMAT_UNCOMPRESSED: guidFormat spans offsets 5..20
+              // (bLength, bDescriptorType, bDescriptorSubtype, bFormatIndex,
+              // bNumFrameDescriptors precede it).
+              // 未压缩格式描述符：guidFormat 位于偏移 5..20（其前依次为
+              // bLength、bDescriptorType、bDescriptorSubtype、bFormatIndex、
+              // bNumFrameDescriptors）。
+              std::copy(d + 5, d + 21, fmt.guid.begin());
               vs.formats.push_back(std::move(fmt));
               break;
             }

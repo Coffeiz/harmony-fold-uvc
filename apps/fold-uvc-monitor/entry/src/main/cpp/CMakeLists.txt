@@ -16,6 +16,7 @@ add_library(fold_uvc_monitor SHARED
   usb_transfer_loop.cpp
   video_renderer.cpp
   audio_passthrough.cpp
+  codec_capability_probe.cpp
 )
 
 target_include_directories(fold_uvc_monitor PRIVATE
@@ -38,4 +39,6 @@ target_link_libraries(fold_uvc_monitor PUBLIC
   image_source
   pixelmap
   usb_ndk.z
+  native_media_codecbase
+  native_media_core
 )

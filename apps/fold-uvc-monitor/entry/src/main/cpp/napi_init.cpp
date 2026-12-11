@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <string>
 
 #include <uvc/descriptor_parser.h>
 #include <uvc/stream_control.h>
@@ -18,9 +19,11 @@
 #include <native_window/external_window.h>
 
 #include "audio_passthrough.h"
+#include "codec_capability_probe.h"
 #include "frame_slot_pool.h"
 #include "pipeline_types.h"
 #include "usb_transfer_loop.h"
+#include "video_mode_policy.h"
 #include "video_renderer.h"
 
 namespace {
@@ -268,8 +271,10 @@ napi_value NapiPrepareSession(napi_env env, napi_callback_info info) {
   const uvc::ParseStatus ps =
       uvc::DescriptorParser::Parse(raw.data() + desc_off, raw.size() - desc_off, &parsed);
   OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
-               "prepareSession len=%{public}d parse=%{public}d", static_cast<int>(raw.size()),
-               static_cast<int>(ps));
+               "prepareSession len=%{public}d parse=%{public}d bcdUSB=%{public}x",
+               static_cast<int>(raw.size()), static_cast<int>(ps),
+               raw.size() >= 4 ? (static_cast<unsigned>(raw[2]) |
+                                   (static_cast<unsigned>(raw[3]) << 8)) : 0u);
   if (ps != uvc::ParseStatus::kOk) {
     napi_value f;
     napi_get_boolean(env, false, &f);
@@ -278,72 +283,46 @@ napi_value NapiPrepareSession(napi_env env, napi_callback_info info) {
   }
   for (const auto& vs : parsed.videoStreaming) {
     for (const auto& fmt : vs.formats) {
+      char guid_hex[3 * 16 + 1] = {0};
+      static const char* kHex = "0123456789abcdef";
+      for (size_t gi = 0; gi < fmt.guid.size(); ++gi) {
+        guid_hex[gi * 3] = kHex[(fmt.guid[gi] >> 4) & 0x0F];
+        guid_hex[gi * 3 + 1] = kHex[fmt.guid[gi] & 0x0F];
+        guid_hex[gi * 3 + 2] = (gi + 1 == fmt.guid.size()) ? '\0' : ' ';
+      }
       OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
-                   "fmt idx=%{public}d kind=%{public}d frames=%{public}d",
+                   "fmt idx=%{public}d kind=%{public}d yuy2=%{public}d frames=%{public}d "
+                   "guid=[%{public}s]",
                    static_cast<int>(fmt.formatIndex), static_cast<int>(fmt.kind),
-                   static_cast<int>(fmt.frames.size()));
-      if (false) for (const auto& fr : fmt.frames) {
+                   fmt.IsYuy2() ? 1 : 0, static_cast<int>(fmt.frames.size()), guid_hex);
+      for (const auto& fr : fmt.frames) {
+        std::string interval_list;
+        for (size_t i = 0; i < fr.intervals.discrete100ns.size(); ++i) {
+          if (i != 0) {
+            interval_list += ',';
+          }
+          interval_list += std::to_string(fr.intervals.discrete100ns[i]);
+        }
         OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
-                     "  frame idx=%{public}d %{public}ux%{public}u max=%{public}u",
+                     "  frame idx=%{public}d %{public}ux%{public}u max=%{public}u "
+                     "defaultInterval=%{public}u fps=%{public}.1f intervals=[%{public}s]",
                      static_cast<int>(fr.frameIndex), static_cast<unsigned>(fr.width),
                      static_cast<unsigned>(fr.height),
-                     static_cast<unsigned>(fr.maxVideoFrameBufferSize));
+                     static_cast<unsigned>(fr.maxVideoFrameBufferSize),
+                     static_cast<unsigned>(fr.defaultInterval100ns), fr.DefaultFps(),
+                     interval_list.c_str());
       }
     }
   }
-  uvc::VideoSelection sel = uvc::StreamSelector::SelectVideoStream(parsed);
-  // Prefer MJPEG (typically 5-10x less bandwidth than raw YUY2 on USB 2.0).
-  // 优先 MJPEG（USB 2.0 下带宽通常比裸 YUY2 低 5-10 倍）。
-  if (sel.valid && sel.isYuy2) {
-    for (const auto& vs : parsed.videoStreaming) {
-      bool found = false;
-      for (const auto& fmt : vs.formats) {
-        if (fmt.kind != uvc::VideoFormatKind::kMjpeg) {
-          continue;
-        }
-        const uvc::VideoFrameDesc* best = nullptr;
-        for (const auto& fr : fmt.frames) {
-          if (best == nullptr || fr.width * fr.height > best->width * best->height) {
-            best = &fr;
-          }
-          if (fr.width == 1920 && fr.height == 1080) {
-            best = &fr;
-            break;
-          }
-        }
-        if (best == nullptr) {
-          continue;
-        }
-        sel.valid = true;
-        sel.interfaceNumber = vs.interfaceNumber;
-        sel.formatKind = uvc::VideoFormatKind::kMjpeg;
-        sel.isYuy2 = false;
-        sel.formatIndex = fmt.formatIndex;
-        sel.frameIndex = best->frameIndex;
-        sel.width = best->width;
-        sel.height = best->height;
-        sel.frameInterval100ns =
-            best->defaultInterval100ns != 0 ? best->defaultInterval100ns : 166666u;
-        sel.expectedFrameBytes = 0;
-        sel.maxVideoFrameSize = best->maxVideoFrameBufferSize;
-        for (const auto& alt : vs.altSettings) {
-          if (alt.hasEndpoint) {
-            sel.endpointAddress = alt.endpoint.address;
-            sel.isIsochronous = alt.endpoint.IsIsochronous();
-            break;
-          }
-        }
-        found = true;
-        break;
-      }
-      if (found) {
-        break;
-      }
-    }
-  }
+  const uvc::VideoSelection sel =
+      uvc::StreamSelector::SelectVideoStream(parsed, monitor::PreferredVideoMode());
   OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
-               "prepareSession select valid=%{public}d iface=%{public}u", sel.valid ? 1 : 0,
-               static_cast<unsigned>(sel.interfaceNumber));
+               "prepareSession select valid=%{public}d iface=%{public}u %{public}ux%{public}u "
+               "yuy2=%{public}d fps=%{public}.1f interval=%{public}u",
+               sel.valid ? 1 : 0, static_cast<unsigned>(sel.interfaceNumber),
+               static_cast<unsigned>(sel.width), static_cast<unsigned>(sel.height),
+               sel.isYuy2 ? 1 : 0, sel.fps,
+               static_cast<unsigned>(sel.frameInterval100ns));
   napi_value okv;
   napi_get_boolean(env, sel.valid, &okv);
   napi_set_named_property(env, obj, "ok", okv);
@@ -479,6 +458,53 @@ void SetInt64Prop(napi_env env, napi_value obj, const char* key, int64_t val) {
   napi_set_named_property(env, obj, key, v);
 }
 
+void SetBoolProp(napi_env env, napi_value obj, const char* key, bool val) {
+  napi_value v;
+  napi_get_boolean(env, val, &v);
+  napi_set_named_property(env, obj, key, v);
+}
+
+void SetInt32Prop(napi_env env, napi_value obj, const char* key, int32_t val) {
+  napi_value v;
+  napi_create_int32(env, val, &v);
+  napi_set_named_property(env, obj, key, v);
+}
+
+void SetStringProp(napi_env env, napi_value obj, const char* key, const std::string& val) {
+  napi_value v;
+  napi_create_string_utf8(env, val.c_str(), val.size(), &v);
+  napi_set_named_property(env, obj, key, v);
+}
+
+// probeCodecCapability(): reports whether the platform exposes a hardware
+// MJPEG/H.264 decoder and which sizes/frame rates it covers.
+// 探测平台是否提供 MJPEG/H.264 硬件解码器及其分辨率/帧率能力。
+napi_value NapiProbeCodecCapability(napi_env env, napi_callback_info /*info*/) {
+  const monitor::CodecCapabilityInfo info = monitor::ProbeCodecCapabilities();
+  OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag, "codec probe: %{public}s",
+               monitor::FormatCodecCapabilities(info).c_str());
+
+  napi_value obj;
+  napi_create_object(env, &obj);
+  SetBoolProp(env, obj, "mjpegSupported", info.mjpegSupported);
+  SetBoolProp(env, obj, "mjpegHardware", info.mjpegHardware);
+  SetStringProp(env, obj, "mjpegName", info.mjpegName);
+  SetBoolProp(env, obj, "mjpeg1080p60", info.mjpeg1080p60);
+  SetInt32Prop(env, obj, "mjpegMinWidth", info.mjpegMinWidth);
+  SetInt32Prop(env, obj, "mjpegMaxWidth", info.mjpegMaxWidth);
+  SetInt32Prop(env, obj, "mjpegMinHeight", info.mjpegMinHeight);
+  SetInt32Prop(env, obj, "mjpegMaxHeight", info.mjpegMaxHeight);
+  SetStringProp(env, obj, "mjpegNativeBufferFormats", info.mjpegNativeBufferFormats);
+  SetBoolProp(env, obj, "h264Supported", info.h264Supported);
+  SetBoolProp(env, obj, "h264Hardware", info.h264Hardware);
+  SetStringProp(env, obj, "h264Name", info.h264Name);
+  SetBoolProp(env, obj, "h264HighProfile", info.h264HighProfile);
+  SetBoolProp(env, obj, "h2641080p60", info.h2641080p60);
+  SetInt32Prop(env, obj, "videoDecoderCount", info.videoDecoderCount);
+  SetStringProp(env, obj, "videoDecoderList", info.videoDecoderList);
+  return obj;
+}
+
 napi_value NapiGetStats(napi_env env, napi_callback_info /*info*/) {
   napi_value obj;
   napi_create_object(env, &obj);
@@ -519,8 +545,16 @@ static napi_value Init(napi_env env, napi_value exports) {
       {"setMuted", nullptr, NapiSetMuted, nullptr, nullptr, nullptr, napi_default, nullptr},
       {"setVolume", nullptr, NapiSetVolume, nullptr, nullptr, nullptr, napi_default, nullptr},
       {"getStats", nullptr, NapiGetStats, nullptr, nullptr, nullptr, napi_default, nullptr},
+      {"probeCodecCapability", nullptr, NapiProbeCodecCapability, nullptr, nullptr, nullptr,
+       napi_default, nullptr},
   };
   napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);
+
+  // Log decoder capability once at load time so bring-up diagnostics are
+  // available without any UI interaction.
+  // 模块加载时记录一次解码能力，便于无 UI 交互的真机诊断。
+  OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag, "codec probe: %{public}s",
+               monitor::FormatCodecCapabilities(monitor::ProbeCodecCapabilities()).c_str());
 
   // Bind XComponent native surface callbacks if ArkTS loaded via XComponent libraryname.
   // 若经 XComponent libraryname 加载本动态库，绑定原生 Surface 回调。
