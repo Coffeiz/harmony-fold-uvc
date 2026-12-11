@@ -11,7 +11,8 @@ endif()
 
 add_library(uvc_core STATIC
   src/descriptor_parser.cpp
-  src/frame_assembler.cpp)
+  src/frame_assembler.cpp
+  src/stream_control.cpp)
 add_library(uvc::core ALIAS uvc_core)
 
 target_include_directories(uvc_core PUBLIC

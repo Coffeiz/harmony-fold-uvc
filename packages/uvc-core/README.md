@@ -27,6 +27,7 @@ lock-free SPSC ring primitives for the zero-frame-buildup render path.
 | `include/uvc/descriptor_parser.h` | Parses a raw USB Configuration Descriptor (plus optional Device Descriptor) into UVC VS formats/frame rates/endpoints and UAC PCM formats. / 将原始 USB 配置描述符（及可选设备描述符）解析为 UVC VS 格式/帧率/端点与 UAC PCM 格式。 |
 | `include/uvc/frame_assembler.h` | Strips UVC payload headers, tracks FID/EOF/ERR, assembles MJPEG or YUY2 frames into a pre-allocated buffer and emits them via a plain callback. / 剥离 UVC 载荷头，跟踪 FID/EOF/ERR，在预分配缓冲中拼装 MJPEG 或 YUY2 帧并经回调输出。 |
 | `include/uvc/ring_buffer.h` | `SpscByteRing` (PCM audio streaming) and `SpscExchange` (latest-frame handle exchange with overwrite-on-full). / `SpscByteRing`（PCM 音频流）与 `SpscExchange`（满即覆盖的最新帧句柄交换）。 |
+| `include/uvc/stream_control.h` | UVC `VS_PROBE_CONTROL`/`VS_COMMIT_CONTROL` binary codec, UAC sample-rate encoder, and `StreamSelector` for video format, isochronous/bulk alt setting, and PCM audio selection. / UVC Probe/Commit 控制块编解码、UAC 采样率编码与音视频流/备用设置选择器。 |
 
 ## Build & test / 构建与测试
 

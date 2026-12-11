@@ -91,6 +91,25 @@ inline uint32_t ReadLE32(const uint8_t* p) {
   return ReadLE24(p) | (static_cast<uint32_t>(p[3]) << 24);
 }
 
+// Little-endian write helpers. / 小端写入辅助函数。
+inline void WriteLE16(uint8_t* p, uint16_t v) {
+  p[0] = static_cast<uint8_t>(v & 0xFF);
+  p[1] = static_cast<uint8_t>((v >> 8) & 0xFF);
+}
+
+inline void WriteLE24(uint8_t* p, uint32_t v) {
+  p[0] = static_cast<uint8_t>(v & 0xFF);
+  p[1] = static_cast<uint8_t>((v >> 8) & 0xFF);
+  p[2] = static_cast<uint8_t>((v >> 16) & 0xFF);
+}
+
+inline void WriteLE32(uint8_t* p, uint32_t v) {
+  p[0] = static_cast<uint8_t>(v & 0xFF);
+  p[1] = static_cast<uint8_t>((v >> 8) & 0xFF);
+  p[2] = static_cast<uint8_t>((v >> 16) & 0xFF);
+  p[3] = static_cast<uint8_t>((v >> 24) & 0xFF);
+}
+
 // Formats a 16-byte GUID into canonical lowercase string form, e.g.
 // "32595559-0000-0010-8000-00aa00389b71". Useful for diagnostics and logging.
 // 将 16 字节 GUID 格式化为规范的小写字符串，例如
