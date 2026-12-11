@@ -1,7 +1,9 @@
 import { display } from '@kit.ArkUI';
+import { common } from '@kit.AbilityKit';
 import { Callback } from '@kit.BasicServicesKit';
 import nativeMonitor, { PipelineStats } from 'libfold_uvc_monitor.so';
 import { UsbDeviceHelper, UsbSessionInfo } from '../usb/UsbDeviceHelper';
+import { CameraKitPreview, UsbCameraInfo } from '../camera/CameraKitPreview';
 
 @Entry
 @Component
@@ -27,6 +29,11 @@ struct Index {
   @State droppedText: string = '0';
 
   private usbHelper: UsbDeviceHelper = new UsbDeviceHelper();
+  private cameraKit: CameraKitPreview = new CameraKitPreview();
+  @State cameraKitActive: boolean = false;
+  @State cameraKitCameraId: string = '';
+  private cameraKitSurfaceId: string = '';
+  private cameraKitController: XComponentController = new XComponentController();
   private statsTimerId: number = -1;
   private lastRenderedCount: number = 0;
   private foldCallback: Callback<display.FoldStatus> | null = null;
@@ -49,6 +56,12 @@ struct Index {
 
     this.startStatsPolling();
     void this.usbHelper.connectFirstUvcDevice();
+    // POC: enumerate cameras through Camera Kit for on-device diagnosis.
+    // POC：通过 Camera Kit 枚举摄像头，便于真机诊断。
+    {
+      const camCtx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      void this.cameraKit.listCameras(camCtx);
+    }
   }
 
   onPageShow(): void {
@@ -58,6 +71,8 @@ struct Index {
   }
 
   onPageHide(): void {
+    this.cameraKit.stopPreview();
+    this.cameraKitActive = false;
     this.usbHelper.disconnect();
   }
 
@@ -76,7 +91,7 @@ struct Index {
   }
 
   onUsbAttachEpoch(): void {
-    void this.usbHelper.connectFirstUvcDevice();
+    // void this.usbHelper.connectFirstUvcDevice(); // TEMP: verify renderer
   }
 
   private readCurrentFoldStatus(): display.FoldStatus {
@@ -117,6 +132,50 @@ struct Index {
   }
 
   @Builder
+  CameraKitOverlay() {
+    Stack({ alignContent: Alignment.Bottom }) {
+      XComponent({
+        id: 'camera_kit_surface',
+        type: XComponentType.SURFACE,
+        controller: this.cameraKitController,
+      })
+        .width('100%')
+        .height('100%')
+        .onLoad(() => {
+          const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+          const surface = this.cameraKitController.getXComponentSurfaceId();
+          this.cameraKitSurfaceId = surface;
+          void this.cameraKit.startPreview(ctx, surface, this.cameraKitCameraId);
+        })
+      Button('关闭 Camera Kit 预览 / Close')
+        .height(30)
+        .fontSize(12)
+        .margin({ bottom: 16 })
+        .onClick(() => {
+          this.cameraKit.stopPreview();
+          this.cameraKitActive = false;
+        })
+    }
+    .width('100%')
+    .height('100%')
+    .backgroundColor('#000000')
+  }
+
+  private async enableCameraKit(): Promise<void> {
+    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    const cams: UsbCameraInfo[] = await this.cameraKit.listCameras(ctx);
+    if (cams.length === 0) {
+      this.statusMessage = 'Camera Kit 未枚举到摄像头 / No camera in Camera Kit';
+      return;
+    }
+    const usbCam = cams.find((c) => c.isUsb);
+    const chosen = usbCam !== undefined ? usbCam : cams[0];
+    this.cameraKitCameraId = chosen.cameraId;
+    this.statusMessage = `Camera Kit: ${chosen.cameraId} (usb=${chosen.isUsb})`;
+    this.cameraKitActive = true;
+  }
+
+  @Builder
   VideoViewport() {
     Stack({ alignContent: Alignment.Bottom }) {
       XComponent({
@@ -137,6 +196,18 @@ struct Index {
           Text(this.statusMessage)
             .fontColor('#E5E7EB')
             .fontSize(14)
+          Button('测试图案 / Test pattern')
+            .backgroundColor('#10B981')
+            .fontColor('#FFFFFF')
+            .onClick(() => {
+              nativeMonitor.startTestPattern(960, 540);
+            })
+          Button('Camera Kit 预览 / Camera Kit preview')
+            .backgroundColor('#0EA5E9')
+            .fontColor('#FFFFFF')
+            .onClick(() => {
+              void this.enableCameraKit();
+            })
           Button('扫描并连接 UVC 采集卡 / Scan UVC')
             .backgroundColor('#2563EB')
             .fontColor('#FFFFFF')

@@ -1,5 +1,6 @@
 {
   "string": [
+    { "name": "camera_reason", "value": "Camera Kit preview for USB capture card / 用于 USB 采集卡的相机预览" },
     {
       "name": "module_desc",
       "value": "Fold UVC Monitor Entry Module"

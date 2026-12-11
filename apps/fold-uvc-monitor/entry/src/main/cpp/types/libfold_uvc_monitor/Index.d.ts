@@ -15,6 +15,8 @@ export interface PreparedSession {
   interfaceNumber: number;
   probeData: ArrayBuffer;
 }
+export const startTestPattern: (width: number, height: number) => boolean;
+export const stopTestPattern: () => void;
 export const prepareSession: (rawConfigDescriptor: ArrayBuffer) => PreparedSession;
 export const pushVideoBytes: (payload: ArrayBuffer) => boolean;
 export const setAspectMode: (mode: number) => void;

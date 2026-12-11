@@ -154,7 +154,7 @@ bool UsbTransferLoop::Start(int usb_fd, uint64_t ddk_device_id, bool push_mode,
 
   // Bounded hex head dump for on-device debugging (first 64 bytes).
   // 有界的十六进制头部转储，便于真机调试（前 64 字节）。
-  for (size_t chunk_start = 0; chunk_start < desc_length && chunk_start < 1304; chunk_start += 64) {
+  for (size_t chunk_start = 0; chunk_start < desc_length && chunk_start < 128; chunk_start += 64) {
     char hex[3 * 64 + 1] = {0};
     const size_t dump_len = (desc_length - chunk_start) < 64 ? (desc_length - chunk_start) : 64;
     static const char* kHexDigits = "0123456789abcdef";

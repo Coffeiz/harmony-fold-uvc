@@ -7,6 +7,9 @@
 #include <uvc/descriptor_parser.h>
 #include <uvc/stream_control.h>
 #include <mutex>
+#include <atomic>
+#include <chrono>
+#include <thread>
 #include <vector>
 
 #include <ace/xcomponent/native_interface_xcomponent.h>
@@ -25,8 +28,12 @@ namespace {
 constexpr unsigned int kLogDomain = 0xFF00;
 constexpr const char* kLogTag = "FoldUvcNapi";
 
+void StopTestPatternLocked();
+
 struct AppNativeEngine {
   std::mutex lifecycleMutex;
+  std::thread testPatternThread;
+  std::atomic<bool> testPatternRunning{false};
   OHNativeWindow* window = nullptr;
   uint32_t surfaceWidth = 0;
   uint32_t surfaceHeight = 0;
@@ -312,6 +319,96 @@ napi_value NapiPushVideoBytes(napi_env env, napi_callback_info info) {
   return ret;
 }
 
+namespace {
+int64_t NowSteadyNanosLocal() {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+}  // namespace
+
+void StopTestPatternLocked() {
+  g_engine.testPatternRunning.store(false, std::memory_order_release);
+  if (g_engine.testPatternThread.joinable()) {
+    g_engine.testPatternThread.join();
+  }
+}
+
+// Synthetic YUY2 color-bar source used to validate the EGL/GLES pipeline on
+// devices where USB transfer is blocked by the platform.
+// 合成 YUY2 彩条源，用于在 USB 传输被平台限制的设备上验证 EGL/GLES 管线。
+napi_value NapiStartTestPattern(napi_env env, napi_callback_info info) {
+  size_t argc = 2;
+  napi_value args[2]{};
+  napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+  int32_t width = 640;
+  int32_t height = 360;
+  if (argc >= 1) {
+    napi_get_value_int32(env, args[0], &width);
+  }
+  if (argc >= 2) {
+    napi_get_value_int32(env, args[1], &height);
+  }
+  if (width < 16 || height < 16 || width > 4096 || height > 4096) {
+    napi_value f;
+    napi_get_boolean(env, false, &f);
+    return f;
+  }
+  std::lock_guard<std::mutex> lock(g_engine.lifecycleMutex);
+  StopTestPatternLocked();
+  g_engine.pool.Allocate(static_cast<size_t>(width) * height * 2u + 64u);
+  g_engine.stats.width.store(static_cast<uint32_t>(width), std::memory_order_relaxed);
+  g_engine.stats.height.store(static_cast<uint32_t>(height), std::memory_order_relaxed);
+  g_engine.stats.isYuy2.store(true, std::memory_order_relaxed);
+  if (g_engine.window != nullptr) {
+    g_engine.renderer.OnSurfaceResized(g_engine.surfaceWidth, g_engine.surfaceHeight);
+    g_engine.renderer.Start(g_engine.window, &g_engine.pool, &g_engine.controls,
+                            &g_engine.stats);
+  }
+  g_engine.testPatternRunning.store(true, std::memory_order_release);
+  g_engine.testPatternThread = std::thread([width, height]() {
+    std::vector<uint8_t> frame(static_cast<size_t>(width) * height * 2u);
+    const uint8_t bars[8][3] = {{235, 128, 128}, {210, 16, 146}, {170, 166, 16},
+                                {145, 54, 34},  {106, 202, 222}, {81, 90, 240},
+                                {41, 240, 110}, {16, 128, 128}};
+    uint32_t tick = 0;
+    while (g_engine.testPatternRunning.load(std::memory_order_acquire)) {
+      const int shift = static_cast<int>(tick % static_cast<uint32_t>(width));
+      for (int y = 0; y < height; ++y) {
+        uint8_t* row = frame.data() + static_cast<size_t>(y) * static_cast<size_t>(width) * 2u;
+        for (int x = 0; x < width; x += 2) {
+          const int bar = ((x + shift) * 8 / width) % 8;
+          const uint8_t yy = static_cast<uint8_t>(bars[bar][0] * 235 / 255);
+          const uint8_t u = bars[bar][1];
+          const uint8_t v = bars[bar][2];
+          row[x * 2] = yy;
+          row[x * 2 + 1] = u;
+          row[x * 2 + 2] = yy;
+          row[x * 2 + 3] = v;
+        }
+      }
+      g_engine.pool.PublishCopy(frame.data(), frame.size(), static_cast<uint32_t>(width),
+                                static_cast<uint32_t>(height),
+                                uvc::VideoFormatKind::kUncompressed, NowSteadyNanosLocal());
+      g_engine.stats.framesCaptured.fetch_add(1, std::memory_order_relaxed);
+      g_engine.renderer.NotifyNewFrame();
+      ++tick;
+      std::this_thread::sleep_for(std::chrono::milliseconds(33));
+    }
+  });
+  napi_value t;
+  napi_get_boolean(env, true, &t);
+  return t;
+}
+
+napi_value NapiStopTestPattern(napi_env env, napi_callback_info /*info*/) {
+  std::lock_guard<std::mutex> lock(g_engine.lifecycleMutex);
+  StopTestPatternLocked();
+  napi_value undef;
+  napi_get_undefined(env, &undef);
+  return undef;
+}
+
 void SetInt64Prop(napi_env env, napi_value obj, const char* key, int64_t val) {
   napi_value v;
   napi_create_int64(env, val, &v);
@@ -344,6 +441,10 @@ static napi_value Init(napi_env env, napi_value exports) {
   napi_property_descriptor desc[] = {
       {"startSession", nullptr, NapiStartSession, nullptr, nullptr, nullptr, napi_default, nullptr},
       {"stopSession", nullptr, NapiStopSession, nullptr, nullptr, nullptr, napi_default, nullptr},
+      {"startTestPattern", nullptr, NapiStartTestPattern, nullptr, nullptr, nullptr, napi_default,
+       nullptr},
+      {"stopTestPattern", nullptr, NapiStopTestPattern, nullptr, nullptr, nullptr, napi_default,
+       nullptr},
       {"prepareSession", nullptr, NapiPrepareSession, nullptr, nullptr, nullptr, napi_default,
        nullptr},
       {"pushVideoBytes", nullptr, NapiPushVideoBytes, nullptr, nullptr, nullptr, napi_default,
