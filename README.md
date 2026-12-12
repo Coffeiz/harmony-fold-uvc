@@ -1,5 +1,14 @@
 # harmony-fold-uvc
 
+> [!WARNING]
+> **Project Status: Discontinued / Archived (2026-12-12)**
+>
+> Development of this project has been discontinued because mature UVC monitor apps are already available on the app store and HarmonyOS individual developers face paid signing/permission requirements for USB host access. The repository is preserved for reference: `packages/uvc-core`, `packages/gl-shaders`, and `apps/uvc-probe-cli` on `main` are tested, platform-agnostic C++17 / GLSL ES 3.0 components, while the unverified HarmonyOS app draft remains on branch `feat/fold-uvc-monitor-app`.
+>
+> **项目状态：已停止维护 / 归档（2026-12-12）**
+>
+> 由于应用市场已有成熟同类应用，且个人开发者获取鸿蒙 USB 相关权限签名需要付费认证，本项目已停止继续开发。仓库予以保留作为技术归档与参考：其中 `main` 分支的 `packages/uvc-core`、`packages/gl-shaders` 与 `apps/uvc-probe-cli` 为已通过本地测试的平台无关 C++17 / GLSL ES 3.0 可复用组件；未经鸿蒙真机编译验证的应用层草稿保留在 `feat/fold-uvc-monitor-app` 分支。
+
 > **双语说明 / Bilingual Note**：本仓库所有文档与核心代码注释均保持**中英双语（Chinese / English）**，方便中文开发者与国际协作者阅读。
 
 鸿蒙 7（HarmonyOS NEXT / 7）原生超低延迟 USB UVC 采集卡显示器（Fold S 随身 OLED 便携屏）Monorepo。
