@@ -42,8 +42,8 @@ EGL 上下文、纹理、FBO 和渲染循环由同一专用线程管理。禁止
 
 ## 主分支保护与 PR 工作流
 
-- 联合开发以 `Natsuho-1947/harmony-fold-uvc:main`（`upstream/main`）为唯一正式主线。上游负责正式 CI、版本号、标签和发布。
-- 在 Coffeiz 的开发检出中，`origin` 指向 `Coffeiz/harmony-fold-uvc`。仅向 Fork 的功能分支推送开发提交。正式 PR 从该分支指向上游 main。
+- 原项目仓库的 `main` 是唯一正式主线，由该仓库统一管理正式 CI、版本、标签与发布。
+- Fork 贡献者将开发提交推送到自己的功能分支，向原项目主线提交跨仓库 PR。操作前核对实际远端地址和仓库关系。
 - Fork 的 main 只跟随上游。开始新工作前及上游合并后按[开发指南](docs/development/README.md)同步，分叉时停止并检查差异。
 
 1. **禁止直接向 `main` 推送代码，也不得未经审核与用户明确批准合并 Pull Request。**
