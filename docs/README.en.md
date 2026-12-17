@@ -11,7 +11,7 @@ Development has resumed. The main branch contains C++ packages, shaders and the 
 | What belongs where? | [Monorepo](architecture/README.en.md) · [Development](development/README.en.md) |
 | How to qualify changes? | [P0](testing/p0.en.md) · [Host and P1](testing/README.en.md) |
 | What has been observed? | [Reports](reports/README.en.md) · [Device history](reports/device-history.en.md) |
-| How to contribute? | [AGENTS](../AGENTS.md) · [CI](../.github/workflows/ci.yml) |
+| How to contribute? | [PR guide](ops/release.en.md) · [AGENTS](../AGENTS.md) · [CI](../.github/workflows/ci.yml) |
 
 Keep the [original specification](harmony-uvc-monitor-spec.en.md) and [protocol notes](uvc-protocol-notes.en.md) at stable paths for existing links. Use the ADR for restart decisions and reports for measured behavior.
 
@@ -22,6 +22,7 @@ docs/
 ├── adr/                         # Architecture decisions
 ├── architecture/                # Module boundaries
 ├── development/                 # Development and builds
+├── ops/                         # PRs and releases
 ├── prds/                        # Product requirements
 ├── reports/                     # Evidence and history
 ├── testing/                     # Regression and acceptance

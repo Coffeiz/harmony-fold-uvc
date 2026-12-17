@@ -46,6 +46,8 @@ Start with the [documentation index](docs/README.en.md) and [original specificat
 
 ## Git Workflow & PR Policy
 
+[PR guide](docs/ops/release.en.md) · [Template](.github/PULL_REQUEST_TEMPLATE.en.md)
+
 1. Branch from upstream main and push feature work to your fork. Never push development commits directly to main.
 2. Open a cross-repository PR from the fork branch to `main` in [Natsuho-1947/harmony-fold-uvc](https://github.com/Natsuho-1947/harmony-fold-uvc). Include a bilingual description and build and test results.
 3. Check upstream CI and obtain approval from Antigravity (Neon Cat) on frame buildup, thread safety and resource cleanup before merging.

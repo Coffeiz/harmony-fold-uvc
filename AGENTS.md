@@ -42,6 +42,8 @@ EGL 上下文、纹理、FBO 和渲染循环由同一专用线程管理。禁止
 
 ## 主分支保护与 PR 工作流
 
+创建、更新或审核 PR 前阅读[发版与 PR 规范](docs/ops/release.md)，按[模板](.github/PULL_REQUEST_TEMPLATE.md)完整填写。
+
 - 原项目仓库的 `main` 是唯一正式主线，由该仓库统一管理正式 CI、版本、标签与发布。
 - Fork 贡献者将开发提交推送到自己的功能分支，向原项目主线提交跨仓库 PR。操作前核对实际远端地址和仓库关系。
 - Fork 的 main 只跟随上游。开始新工作前及上游合并后按[开发指南](docs/development/README.md)同步，分叉时停止并检查差异。

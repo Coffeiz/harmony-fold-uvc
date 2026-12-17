@@ -11,7 +11,7 @@
 | 模块归属 | [Monorepo](architecture/README.md) · [开发](development/README.md) |
 | 如何验收 | [P0](testing/p0.md) · [主机与差异测试](testing/README.md) |
 | 历史证据 | [报告](reports/README.md) · [真机记录](reports/device-history.md) |
-| 如何协作 | [AGENTS](../AGENTS.md) · [CI](../.github/workflows/ci.yml) |
+| 如何协作 | [PR 规范](ops/release.md) · [AGENTS](../AGENTS.md) · [CI](../.github/workflows/ci.yml) |
 
 保留[初版规格](harmony-uvc-monitor-spec.md)与[协议笔记](uvc-protocol-notes.md)原路径，兼容已有链接。重启决策查 ADR，实测行为查报告。
 
@@ -22,6 +22,7 @@ docs/
 ├── adr/                         # 架构决策
 ├── architecture/                # 模块边界
 ├── development/                 # 开发与构建
+├── ops/                         # PR 与发布
 ├── prds/                        # 产品需求
 ├── reports/                     # 历史记录与实测
 ├── testing/                     # 回归与验收

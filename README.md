@@ -46,6 +46,8 @@ harmony-fold-uvc/
 
 ## 开发与审核流程
 
+[PR 规范](docs/ops/release.md) · [填写模板](.github/PULL_REQUEST_TEMPLATE.md)
+
 1. 从上游主线创建功能分支，推送到自己的 Fork。禁止直接向 main 提交开发改动。
 2. 从 Fork 功能分支向 [Natsuho-1947/harmony-fold-uvc](https://github.com/Natsuho-1947/harmony-fold-uvc) 的 `main` 提交跨仓库 PR，附中英双语说明及构建、测试结果。
 3. 核对上游 CI，由氖猫（Antigravity）审核帧堆积、线程安全和资源释放，通过后方可合并。
