@@ -1,44 +1,122 @@
-# Continuous integration for the pure C++ packages.
-# 纯 C++ 包的持续集成。
-# Runs on GitHub-hosted runners (ubuntu-latest) so that unit tests are
-# executed and their results are visible on every PR — required by the
-# "verify before claiming" review rule.
-# 在 GitHub 托管 Runner（ubuntu-latest）上运行单元测试，测试结果直接展示在每个 PR
-# 上 —— 满足"先验证再声明"的审核红线。
-
-name: ci
-
+name: Fold UVC CI
+run-name: Fold UVC · ${{ inputs.mode || (github.event_name == 'push' && github.ref != 'refs/heads/main' && 'quick' || 'full') }} · ${{ github.ref_name }}
 on:
   push:
-    branches: [main]
+    branches: ['**']
   pull_request:
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        options: [quick, full]
+        default: full
+        description: Check scope
+      base:
+        type: string
+        default: origin/main
+        description: Quick comparison base
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fold-ci-${{ github.event_name }}-${{ github.ref }}-${{ inputs.mode || 'auto' }}
+  cancel-in-progress: true
 
 jobs:
-  uvc-core:
-    name: uvc-core build & tests
+  plan:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      jobs: ${{ steps.select.outputs.jobs }}
     steps:
       - uses: actions/checkout@v4
-      - name: Configure
-        run: >
-          cmake -S packages/uvc-core -B build/uvc-core
-          -DCMAKE_BUILD_TYPE=Release -DUVC_CORE_BUILD_TESTS=ON
-      - name: Build
-        run: cmake --build build/uvc-core --parallel
-      - name: Test
-        run: ctest --test-dir build/uvc-core --output-on-failure
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - id: select
+        env:
+          MODE: ${{ inputs.mode || (github.event_name == 'push' && github.ref != 'refs/heads/main' && 'quick' || 'full') }}
+          BASE: ${{ inputs.base || 'origin/main' }}
+        run: node scripts/ci/plan.ts
 
-  gl-shaders:
-    name: gl-shaders build & sanity tests
+  quality:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'quality')
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      - name: Configure
-        run: >
-          cmake -S packages/gl-shaders -B build/gl-shaders
-          -DCMAKE_BUILD_TYPE=Release -DGL_SHADERS_BUILD_TESTS=ON
-      - name: Build
-        run: cmake --build build/gl-shaders --parallel
-      - name: Test
-        run: ctest --test-dir build/gl-shaders --output-on-failure
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: node scripts/ci/quality.ts
+
+  rust:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'rust')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          rustup component add rustfmt clippy
+          cargo fmt --all --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo build --workspace --locked
+          cargo test --workspace --locked
+
+  native:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'native')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: bash scripts/ci/native.sh
+
+  abi:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'abi')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          cargo build --locked -p harmony-ffi
+          c++ -std=c++17 -Ipackages/harmony-ffi/include packages/harmony-ffi/tests/abi_smoke.cpp target/debug/libharmony_ffi.a -ldl -lpthread -lm -o target/abi-smoke
+          target/abi-smoke
+
+  summary:
+    name: ${{ (inputs.mode == 'quick' || (github.event_name == 'push' && github.ref != 'refs/heads/main')) && '快速检查' || '完整验收' }}
+    needs: [plan, quality, rust, native, abi]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Verify planned checks
+        env:
+          JOBS: ${{ needs.plan.outputs.jobs }}
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          echo "Commit: $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+          node scripts/ci/plan.ts verify | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash
