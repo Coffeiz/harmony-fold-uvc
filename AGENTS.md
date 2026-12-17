@@ -22,7 +22,7 @@
 
 ## 重启条件
 
-[ADR 0001](docs/adr/0001-rust-engine.md) 定义目标架构。[P0](docs/testing/p0.md) 期间保留 main 的 C++ 基线与根 README 归档状态。实验在独立分支进行。替换模块前须通过 [P1 差异测试](docs/testing/README.md)。
+[ADR 0001](docs/adr/0001-rust-engine.md) 定义目标架构。[P0](docs/testing/p0.md) 期间保留上游 C++ 基线，分别记录开发状态与真机验收结果。实验在独立分支进行。替换模块前须通过 [P1 差异测试](docs/testing/README.md)。
 
 EGL 上下文、纹理、FBO 和渲染循环由同一专用线程管理。禁止跨 Rust 线程传递裸图形句柄。交付时用仓库相对目录树列出变更文件，说明验证结果及缺口。
 
@@ -41,6 +41,10 @@ EGL 上下文、纹理、FBO 和渲染循环由同一专用线程管理。禁止
 - 使用 GitHub Issues、Pull Requests 和审查评论作为共享沟通记录；不得依赖模型私有对话或隐藏上下文。
 
 ## 主分支保护与 PR 工作流
+
+- 联合开发以 `Natsuho-1947/harmony-fold-uvc:main`（`upstream/main`）为唯一正式主线。上游负责正式 CI、版本号、标签和发布。
+- 在 Coffeiz 的开发检出中，`origin` 指向 `Coffeiz/harmony-fold-uvc`。仅向 Fork 的功能分支推送开发提交。正式 PR 从该分支指向上游 main。
+- Fork 的 main 只跟随上游。开始新工作前及上游合并后按[开发指南](docs/development/README.md)同步，分叉时停止并检查差异。
 
 1. **禁止直接向 `main` 推送代码，也不得未经审核与用户明确批准合并 Pull Request。**
 2. **所有修改必须使用命名明确的开发分支和聚焦 PR**（例如 `feat/uvc-core-and-shaders`、`feat/harmony-usb-skeleton`、`feat/av-passthrough-pipeline`、`feat/fold-hover-ui`、`fix/...`）。

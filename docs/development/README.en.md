@@ -2,6 +2,23 @@
 
 [中文](README.md)
 
+## Collaboration and main branch sync
+
+These commands assume Coffeiz’s fork. After an upstream merge and before new work, confirm a clean checkout and verify both remotes. Stop at the first failure. Inspect divergent commits before proceeding and never force a sync.
+
+```sh
+git status -sb
+git remote -v
+git fetch upstream main
+gh repo sync Coffeiz/harmony-fold-uvc --source Natsuho-1947/harmony-fold-uvc --branch main
+git fetch origin main
+git switch main
+git merge --ff-only origin/main
+git rev-parse upstream/main origin/main main
+```
+
+Check that all three SHAs match before branching from `upstream/main`. Push only the feature branch to `origin`. Open the PR from `Coffeiz:<branch>` to `Natsuho-1947/harmony-fold-uvc:main`. Fork CI provides early feedback. Upstream owns acceptance and releases.
+
 ## Rust host scaffold
 
 Run from the repository root with Rust 1.85+, rustfmt, Clippy and a C++17 compiler. The static linking example targets macOS.

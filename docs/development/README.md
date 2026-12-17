@@ -2,6 +2,23 @@
 
 [English](README.en.md)
 
+## 联合开发与主线同步
+
+以下命令适用于 Coffeiz 的 Fork。上游合并后、开始下一项工作前，确认工作区干净并核对远端。按顺序执行，任何一步失败都先停止。若 main 分叉，检查独有提交，禁止强制覆盖。
+
+```sh
+git status -sb
+git remote -v
+git fetch upstream main
+gh repo sync Coffeiz/harmony-fold-uvc --source Natsuho-1947/harmony-fold-uvc --branch main
+git fetch origin main
+git switch main
+git merge --ff-only origin/main
+git rev-parse upstream/main origin/main main
+```
+
+确认三个 SHA 一致，再从 `upstream/main` 创建功能分支。仅将功能分支推送到 `origin`，以 `Coffeiz:<分支>` 为来源、`Natsuho-1947/harmony-fold-uvc:main` 为目标发起 PR。Fork CI 用于预检，正式验收和发布以上游为准。
+
 ## Rust 主机骨架
 
 在仓库根目录使用 Rust 1.85+、rustfmt、Clippy 和 C++17 编译器。以下静态库链接示例适用于 macOS。

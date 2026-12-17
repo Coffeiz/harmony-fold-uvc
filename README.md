@@ -2,10 +2,9 @@
 
 [English](README.en.md)
 
-> [!WARNING]
-> **项目状态：已停止维护 / 归档（2026-12-12）**
+> **联合开发已重启 · P0 验证中**
 >
-> 由于应用市场已有成熟同类应用，且个人开发者获取鸿蒙 USB 相关权限签名需要付费认证，本项目已停止继续开发。仓库予以保留作为技术归档与参考：其中 `main` 分支的 `packages/uvc-core`、`packages/gl-shaders` 与 `apps/uvc-probe-cli` 为已通过本地测试的平台无关 C++17 / GLSL ES 3.0 可复用组件；未经鸿蒙真机编译验证的应用层草稿保留在 `feat/fold-uvc-monitor-app` 分支。
+> 项目于 2026-12-12 暂停维护，现由 Natsuho-1947 与 Coffeiz 在原有 C++ 实现上继续开发。Rust 主机骨架已通过本地测试，鸿蒙采集与工具链仍待[真机验收](docs/testing/p0.md)。重启版本尚未正式发布。
 
 鸿蒙 7（HarmonyOS NEXT / 7）原生超低延迟 USB UVC 采集卡显示器（Fold S 随身 OLED 便携屏）Monorepo。
 
@@ -47,6 +46,7 @@ harmony-fold-uvc/
 
 ## 开发与审核流程
 
-1. **禁止直接向 `main` 推送代码**：所有开发必须在独立分支进行（如 `feat/uvc-core`、`feat/harmony-usb-skeleton`、`fix/...`）。
-2. **提交 Pull Request**：每个里程碑或功能完成后，向 `main` 发起 PR，并附上改动说明（中英双语）与编译/测试结果。
-3. **等待审核后合并**：所有 PR 必须由 **氖猫（Antigravity）** 审核通过（确认无延迟堆积、线程安全与内存泄漏问题）后，才允许合并进 `main`。
+1. 从上游主线创建功能分支，推送到自己的 Fork。禁止直接向 main 提交开发改动。
+2. 从 Fork 功能分支向 [Natsuho-1947/harmony-fold-uvc](https://github.com/Natsuho-1947/harmony-fold-uvc) 的 `main` 提交跨仓库 PR，附中英双语说明及构建、测试结果。
+3. 核对上游 CI，由氖猫（Antigravity）审核帧堆积、线程安全和资源释放，通过后方可合并。
+4. 合并后[同步 Fork 和本地主线](docs/development/README.md)。版本与正式发布由上游统一管理。

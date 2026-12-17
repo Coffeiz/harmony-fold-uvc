@@ -2,10 +2,9 @@
 
 [中文](README.md)
 
-> [!WARNING]
-> **Project Status: Discontinued / Archived (2026-12-12)**
+> **Development resumed · P0 verification in progress**
 >
-> Development of this project has been discontinued because mature UVC monitor apps are already available on the app store and HarmonyOS individual developers face paid signing/permission requirements for USB host access. The repository is preserved for reference: `packages/uvc-core`, `packages/gl-shaders`, and `apps/uvc-probe-cli` on `main` are tested, platform-agnostic C++17 / GLSL ES 3.0 components, while the unverified HarmonyOS app draft remains on branch `feat/fold-uvc-monitor-app`.
+> After a pause on 2026-12-12, Natsuho-1947 and Coffeiz resumed development on the original C++ implementation. The Rust host scaffold passed local tests. HarmonyOS capture and toolchain integration still need [device verification](docs/testing/p0.en.md). The restarted project has no new release yet.
 
 A native ultra-low-latency USB UVC capture card monitor for HarmonyOS NEXT / 7 (Fold S portable OLED display) in a Monorepo architecture.
 
@@ -47,6 +46,7 @@ Start with the [documentation index](docs/README.en.md) and [original specificat
 
 ## Git Workflow & PR Policy
 
-1. Work on a topic branch such as `feat/uvc-core`. Never push directly to `main`.
-2. Open a focused PR against `main` with a bilingual description and build and test results.
-3. Obtain approval from Antigravity (Neon Cat) before merging. Review frame buildup, thread safety and resource leaks.
+1. Branch from upstream main and push feature work to your fork. Never push development commits directly to main.
+2. Open a cross-repository PR from the fork branch to `main` in [Natsuho-1947/harmony-fold-uvc](https://github.com/Natsuho-1947/harmony-fold-uvc). Include a bilingual description and build and test results.
+3. Check upstream CI and obtain approval from Antigravity (Neon Cat) on frame buildup, thread safety and resource cleanup before merging.
+4. After merge, [sync the fork and local main](docs/development/README.en.md). Upstream owns versioning and releases.

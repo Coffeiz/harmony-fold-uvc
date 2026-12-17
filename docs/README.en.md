@@ -2,7 +2,7 @@
 
 [中文](README.md)
 
-The archived main branch contains C++ packages, shaders and the probe CLI. The app lives on `origin/feat/fold-uvc-monitor-app`. The Rust workspace has a host scaffold. Both P0 device checks remain open.
+Development has resumed. The main branch contains C++ packages, shaders and the probe CLI. The app lives on `feat/fold-uvc-monitor-app`. The Rust workspace has a host scaffold. Both P0 device checks remain open.
 
 | Question | Start here |
 | --- | --- |

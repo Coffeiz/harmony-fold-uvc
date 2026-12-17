@@ -2,7 +2,7 @@
 
 [English](README.en.md)
 
-归档主线包含 C++ 包、着色器和诊断 CLI。应用位于 `origin/feat/fold-uvc-monitor-app`。Rust 工作区已有主机骨架，两条 P0 真机验证仍待完成。
+项目已重启，主线包含 C++ 包、着色器和诊断 CLI。应用位于 `feat/fold-uvc-monitor-app`。Rust 工作区已有主机骨架，两条 P0 真机验证仍待完成。
 
 | 问题 | 入口 |
 | --- | --- |
