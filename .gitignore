@@ -23,3 +23,6 @@ apps/fold-uvc-monitor/local.properties
 *.dylib
 *.exe
 compile_commands.json
+
+# Cargo
+/target/
